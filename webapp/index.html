@@ -1,0 +1,411 @@
+<!DOCTYPE html>
+<html lang="ru" data-theme="dark">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1, maximum-scale=1, user-scalable=no, viewport-fit=cover">
+<title>MP3ier</title>
+<meta name="description" content="MP3ier — музыка из открытых источников в Telegram.">
+<meta name="theme-color" content="#000000">
+<meta name="color-scheme" content="dark light">
+<link rel="icon" href="assets/mp3ier-mark.svg" type="image/svg+xml">
+<link rel="manifest" href="manifest.webmanifest">
+<link rel="preload" href="assets/mp3ier-mark.svg" as="image" type="image/svg+xml">
+<link rel="stylesheet" href="style.css?v=10-1796427381">
+<script src="assets/telegram-web-app.js"></script>
+</head>
+<body>
+
+<svg class="sprite" aria-hidden="true" focusable="false" xmlns="http://www.w3.org/2000/svg">
+  <symbol id="i-home" viewBox="0 0 24 24"><path d="M4 10.7 12 4l8 6.7V20a1 1 0 0 1-1 1h-4.6v-6.1H9.6V21H5a1 1 0 0 1-1-1z" fill="currentColor"/></symbol>
+  <symbol id="i-search" viewBox="0 0 24 24"><circle cx="10.8" cy="10.8" r="6.8" fill="none" stroke="currentColor" stroke-width="2"/><path d="m16 16 4.6 4.6" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round"/></symbol>
+  <symbol id="i-library" viewBox="0 0 24 24"><path d="M5 4.5A1.5 1.5 0 0 1 6.5 3h11A1.5 1.5 0 0 1 19 4.5v15a1.5 1.5 0 0 1-1.5 1.5h-11A1.5 1.5 0 0 1 5 19.5z" fill="none" stroke="currentColor" stroke-width="1.8"/><path d="M9 8v7.2a2.2 2.2 0 1 1-1.4-2.1V7l5-1v6.2a2.2 2.2 0 1 1-1.4-2.1V5.6" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"/></symbol>
+  <symbol id="i-user" viewBox="0 0 24 24"><circle cx="12" cy="8" r="4" fill="currentColor"/><path d="M4.5 20c.6-3.9 3.7-6 7.5-6s6.9 2.1 7.5 6c.1.6-.3 1-.9 1H5.4c-.6 0-1-.4-.9-1z" fill="currentColor"/></symbol>
+  <symbol id="i-play" viewBox="0 0 24 24"><path d="M8 4.8c0-.9 1-1.4 1.7-.9l10 7.2c.6.4.6 1.4 0 1.8l-10 7.2c-.7.5-1.7 0-1.7-.9z" fill="currentColor"/></symbol>
+  <symbol id="i-pause" viewBox="0 0 24 24"><rect x="6" y="4" width="4" height="16" rx="1.3" fill="currentColor"/><rect x="14" y="4" width="4" height="16" rx="1.3" fill="currentColor"/></symbol>
+  <symbol id="i-prev" viewBox="0 0 24 24"><path d="M6 5.5v13M18 6.2v11.6c0 .9-1 1.4-1.7.9l-7.8-5.8a1.1 1.1 0 0 1 0-1.8l7.8-5.8c.7-.5 1.7 0 1.7.9z" fill="currentColor"/></symbol>
+  <symbol id="i-next" viewBox="0 0 24 24"><path d="M18 5.5v13M6 6.2v11.6c0 .9 1 1.4 1.7.9l7.8-5.8a1.1 1.1 0 0 0 0-1.8L7.7 5.3C7 4.8 6 5.3 6 6.2z" fill="currentColor"/></symbol>
+  <symbol id="i-heart" viewBox="0 0 24 24"><path d="M12 20.4S3.6 15.2 3.6 9.3A4.7 4.7 0 0 1 12 6.4a4.7 4.7 0 0 1 8.4 2.9c0 5.9-8.4 11.1-8.4 11.1z" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linejoin="round"/></symbol>
+  <symbol id="i-heart-fill" viewBox="0 0 24 24"><path d="M12 20.4S3.6 15.2 3.6 9.3A4.7 4.7 0 0 1 12 6.4a4.7 4.7 0 0 1 8.4 2.9c0 5.9-8.4 11.1-8.4 11.1z" fill="currentColor"/></symbol>
+  <symbol id="i-share" viewBox="0 0 24 24"><path d="M4 11.5v7A2.5 2.5 0 0 0 6.5 21h11a2.5 2.5 0 0 0 2.5-2.5v-7" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round"/><path d="M12 3v12M7.8 6.8 12 2.6l4.2 4.2" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round"/></symbol>
+  <symbol id="i-lyrics" viewBox="0 0 24 24"><path d="M5 6h14M5 11h10M5 16h14M5 21h7" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round"/></symbol>
+  <symbol id="i-plus" viewBox="0 0 24 24"><path d="M12 5v14M5 12h14" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round"/></symbol>
+  <symbol id="i-settings" viewBox="0 0 24 24"><path d="M9.7 3.4a2 2 0 0 1 4.6 0l.2 1a1.7 1.7 0 0 0 2.5 1l.9-.5a2 2 0 0 1 2.3 3.5l-.8.6a1.7 1.7 0 0 0 0 2.7l.8.6a2 2 0 0 1-2.3 3.5l-.9-.5a1.7 1.7 0 0 0-2.5 1l-.2 1a2 2 0 0 1-4.6 0l-.2-1a1.7 1.7 0 0 0-2.5-1l-.9.5a2 2 0 0 1-2.3-3.5l.8-.6a1.7 1.7 0 0 0 0-2.7l-.8-.6a2 2 0 0 1 2.3-3.5l.9.5a1.7 1.7 0 0 0 2.5-1z" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linejoin="round"/><circle cx="12" cy="12" r="3.1" fill="none" stroke="currentColor" stroke-width="1.8"/></symbol>
+  <symbol id="i-logout" viewBox="0 0 24 24"><path d="M15 4h3.2A1.8 1.8 0 0 1 20 5.8v12.4a1.8 1.8 0 0 1-1.8 1.8H15M10 17l5-5-5-5M15 12H3" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round"/></symbol>
+  <symbol id="i-chev-r" viewBox="0 0 24 24"><path d="m9 5 7 7-7 7" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"/></symbol>
+  <symbol id="i-chev-l" viewBox="0 0 24 24"><path d="m15 5-7 7 7 7" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"/></symbol>
+  <symbol id="i-close" viewBox="0 0 24 24"><path d="m6 6 12 12M18 6 6 18" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round"/></symbol>
+  <symbol id="i-check" viewBox="0 0 24 24"><path d="m5 12.5 4.4 4.4L19 7.2" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round"/></symbol>
+  <symbol id="i-more" viewBox="0 0 24 24"><circle cx="5" cy="12" r="1.7" fill="currentColor"/><circle cx="12" cy="12" r="1.7" fill="currentColor"/><circle cx="19" cy="12" r="1.7" fill="currentColor"/></symbol>
+  <symbol id="i-wave" viewBox="0 0 24 24"><path d="M3 12h2.5l2-6 3 12 3-9 2 5 1.5-3H21" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"/></symbol>
+  <symbol id="i-sparkle" viewBox="0 0 24 24"><path d="M12 1.8c.7 0 1 .5 1.2 1.3l1 4.6c.3 1.5 1.5 2.7 3 3l4.6 1c.8.2 1.3.5 1.3 1.2s-.5 1-1.3 1.2l-4.6 1c-1.5.3-2.7 1.5-3 3l-1 4.6c-.2.8-.5 1.3-1.2 1.3s-1-.5-1.2-1.3l-1-4.6c-.3-1.5-1.5-2.7-3-3l-4.6-1c-.8-.2-1.3-.5-1.3-1.2s.5-1 1.3-1.2l4.6-1c1.5-.3 2.7-1.5 3-3l1-4.6c.2-.8.5-1.3 1.2-1.3z" fill="currentColor"/></symbol>
+  <symbol id="i-clock" viewBox="0 0 24 24"><circle cx="12" cy="12" r="8.6" fill="none" stroke="currentColor" stroke-width="1.8"/><path d="M12 7.4V12l3.2 2" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round"/></symbol>
+  <symbol id="i-trash" viewBox="0 0 24 24"><path d="M4 7h16M9 7V4.8c0-.4.4-.8.8-.8h4.4c.4 0 .8.4.8.8V7M6.4 7l.8 13.1c0 .5.5.9 1 .9h7.6c.5 0 1-.4 1-.9L17.6 7" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round"/></symbol>
+  <symbol id="i-globe" viewBox="0 0 24 24"><circle cx="12" cy="12" r="8.6" fill="none" stroke="currentColor" stroke-width="1.7"/><path d="M3.8 12h16.4M12 3.4c2.1 2.4 3.2 5.3 3.2 8.6s-1.1 6.2-3.2 8.6c-2.1-2.4-3.2-5.3-3.2-8.6S9.9 5.8 12 3.4z" fill="none" stroke="currentColor" stroke-width="1.5"/></symbol>
+  <symbol id="i-download" viewBox="0 0 24 24"><path d="M12 3v12M7.6 10.8 12 15.2l4.4-4.4M4.5 20h15" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round"/></symbol>
+  <symbol id="i-list" viewBox="0 0 24 24"><path d="M8 6h12M8 12h12M8 18h12" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round"/><circle cx="4.2" cy="6" r="1.2" fill="currentColor"/><circle cx="4.2" cy="12" r="1.2" fill="currentColor"/><circle cx="4.2" cy="18" r="1.2" fill="currentColor"/></symbol>
+  <symbol id="i-shuffle" viewBox="0 0 24 24"><path d="M3 7h3.2c1.2 0 2.3.6 3 1.6l5.6 7.8c.7 1 1.8 1.6 3 1.6H21M18 4l3 3-3 3M3 17h3.2c1.2 0 2.3-.6 3-1.6l1-1.4M18 14l3 3-3 3M14.5 9.5l.9-1.3c.7-1 1.8-1.6 3-1.6H21" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"/></symbol>
+  <symbol id="i-repeat" viewBox="0 0 24 24"><path d="M4 9.5A4.5 4.5 0 0 1 8.5 5H20M17 2l3 3-3 3M20 14.5a4.5 4.5 0 0 1-4.5 4.5H4M7 22l-3-3 3-3" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"/></symbol>
+  <symbol id="i-telegram" viewBox="0 0 24 24"><path d="M21.5 3.2 2.7 10.5c-1 .4-1 1.3-.2 1.6l4.8 1.5 1.8 5.6c.2.6.5.7 1 .4l2.6-2.2 4.8 3.5c.8.5 1.5.2 1.7-.8L22.7 4.4c.3-1.2-.4-1.6-1.2-1.2zM9 13.6l9-5.6c.4-.3.8-.1.5.2l-7.4 6.7-.3 3.3L9 13.6z" fill="currentColor"/></symbol>
+  <symbol id="i-music" viewBox="0 0 24 24"><path d="M9 18V6l10-2v12" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round"/><circle cx="6" cy="18" r="3" fill="none" stroke="currentColor" stroke-width="1.9"/><circle cx="16" cy="16" r="3" fill="none" stroke="currentColor" stroke-width="1.9"/></symbol>
+  <symbol id="i-users" viewBox="0 0 24 24"><circle cx="9" cy="8" r="3.6" fill="currentColor"/><path d="M2.5 19c.5-3.4 3.2-5.4 6.5-5.4s6 2 6.5 5.4c.1.6-.3 1-.9 1H3.4c-.6 0-1-.4-.9-1z" fill="currentColor"/><circle cx="17.5" cy="9.2" r="2.6" fill="currentColor" opacity=".72"/><path d="M16.2 14.2c2.8.2 4.8 2 5.3 4.8.1.6-.3 1-.9 1h-3.1c.2-2.3-.4-4.2-1.3-5.8z" fill="currentColor" opacity=".72"/></symbol>
+  <symbol id="i-fire" viewBox="0 0 24 24"><path d="M13.5 2.5c.5 3.4-2.4 4.7-2.4 7.1 0 1.2.7 2 1.6 2.6.1-1.7 1.1-2.8 2.4-3.8 2.1 2.1 3.3 4.4 3.3 6.9A6.4 6.4 0 0 1 12 21.6a6.4 6.4 0 0 1-6.4-6.3c0-4.8 3.7-7.5 7.9-12.8z" fill="currentColor"/></symbol>
+  <symbol id="i-car" viewBox="0 0 24 24"><path d="m5 11 1.8-4.2A2 2 0 0 1 8.6 5.5h6.8a2 2 0 0 1 1.8 1.3L19 11M4 11h16a1.5 1.5 0 0 1 1.5 1.5v3.2a1.3 1.3 0 0 1-1.3 1.3H3.8a1.3 1.3 0 0 1-1.3-1.3v-3.2A1.5 1.5 0 0 1 4 11z" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linejoin="round"/><circle cx="7" cy="17.5" r="1.8" fill="currentColor"/><circle cx="17" cy="17.5" r="1.8" fill="currentColor"/></symbol>
+  <symbol id="i-moon" viewBox="0 0 24 24"><path d="M20.2 14.8A8.4 8.4 0 0 1 9.2 3.8a8.4 8.4 0 1 0 11 11z" fill="currentColor"/></symbol>
+  <symbol id="i-party" viewBox="0 0 24 24"><path d="m4 20 4.2-10.2L18.4 20zM13.5 4.5c1.6.4 2.6 1.4 3 3M17.2 2.2c2.6.6 4.2 2.2 4.8 4.8M15.2 9.8c1.3.3 2.2 1.2 2.5 2.5" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"/><circle cx="19.2" cy="8.2" r="1" fill="currentColor"/><circle cx="12.5" cy="3.5" r="1" fill="currentColor"/></symbol>
+  <symbol id="i-bolt" viewBox="0 0 24 24"><path d="M13.2 2.5 4.8 13.2h5.6L10.8 21.5l8.4-10.7h-5.6z" fill="currentColor"/></symbol>
+  <symbol id="i-sun" viewBox="0 0 24 24"><circle cx="12" cy="12" r="4.2" fill="currentColor"/><path d="M12 2.5v2.3M12 19.2v2.3M2.5 12h2.3M19.2 12h2.3M5.3 5.3l1.6 1.6M17.1 17.1l1.6 1.6M18.7 5.3l-1.6 1.6M6.9 17.1l-1.6 1.6" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round"/></symbol>
+  <symbol id="i-refresh" viewBox="0 0 24 24"><path d="M20 11a8 8 0 1 0-2.3 6.4M20 4.5V11h-6.5" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round"/></symbol>
+  <symbol id="i-info" viewBox="0 0 24 24"><circle cx="12" cy="12" r="9" fill="none" stroke="currentColor" stroke-width="1.8"/><path d="M12 10.5V17M12 7.4v.1" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round"/></symbol>
+  <symbol id="i-arrow-r" viewBox="0 0 24 24"><path d="M4 12h15M13.5 5.5 20 12l-6.5 6.5" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"/></symbol>
+</svg>
+
+<div id="login" class="login">
+  <div class="login-art">
+    <img src="assets/mp3ier-mark.svg" alt="" width="96" height="96">
+    <span class="login-glow"></span>
+  </div>
+  <div class="login-kicker">Твоя музыка</div>
+  <h1 class="login-title">MP3ier</h1>
+  <p class="login-text">Слушай любимые треки, собирай медиатеку и открывай новое — прямо в Telegram.</p>
+  <button class="btn primary login-btn" id="loginBtn" type="button">
+    <svg class="ic" aria-hidden="true"><use href="#i-telegram"/></svg>
+    Продолжить с Telegram
+  </button>
+  <p class="login-note" id="loginNote">Откроется бот — вернись сюда после входа</p>
+</div>
+
+<div class="app" id="app" aria-hidden="true">
+  <main class="main" id="main">
+
+    <section class="screen on" id="home" aria-label="Главная">
+      <div class="top">
+        <div class="brand">
+          <span class="brand-mark"><svg class="ic"><use href="#i-wave"/></svg></span>
+          <span class="brand-name">MP3ier</span>
+        </div>
+        <div class="top-actions">
+          <button class="icon-btn glass" id="homeSettings" data-icon-button type="button" aria-label="Настройки">
+            <span class="icon-lottie settings-icon" data-icon-lottie="icons/settings.json" aria-hidden="true"></span>
+          </button>
+          <button class="avatar-btn" id="homeAvatar" type="button" aria-label="Профиль"><span>?</span></button>
+        </div>
+      </div>
+
+      <div class="award-hero">
+        <div class="crystal-wrap">
+          <div class="crystal-fallback"><img id="heroCrystalImage" src="assets/white.PNG" alt="" width="132" height="132"></div>
+        </div>
+        <h1 class="shine" id="heroTitle">MP3ier</h1>
+        <div class="sub" id="heroSub">Музыка из открытых источников</div>
+      </div>
+
+      <div class="stats-row" id="heroStats">
+        <div class="stat"><b>—</b><span>прослушано</span></div>
+        <div class="stat"><b>—</b><span>любимых</span></div>
+        <div class="stat"><b>—</b><span>плейлистов</span></div>
+      </div>
+
+      <div class="vprog" id="waveCard">
+        <div class="vprog-top">
+          <span>Моя волна</span>
+          <b id="waveCount">∞</b>
+        </div>
+        <div class="vprog-bar" id="waveBars" aria-hidden="true"></div>
+        <div class="vprog-sub" id="waveHint">Бесконечная музыка под твой вкус</div>
+      </div>
+
+      <div class="hero-action">
+        <button class="btn primary shimmer" id="waveBtn" type="button">
+          <svg class="ic" aria-hidden="true"><use href="#i-wave"/></svg>
+          Включить волну
+        </button>
+        <button class="btn secondary mt8" id="searchBtn" type="button">
+          <svg class="ic" aria-hidden="true"><use href="#i-search"/></svg>
+          Найти трек
+        </button>
+      </div>
+
+      <div class="w-wrap section-gap">
+        <div class="section-head">
+          <h2>Под настроение</h2>
+          <button class="link-btn" id="allMoods" type="button">Все</button>
+        </div>
+        <div class="w-tiles" id="moods"></div>
+      </div>
+
+      <div class="w-wrap section-gap" id="recentSection">
+        <div class="section-head">
+          <h2>Недавние</h2>
+          <button class="link-btn" data-go="library" data-libtab="recent" type="button">Все</button>
+        </div>
+        <div class="list-card" id="homeRecent"></div>
+      </div>
+
+      <div class="w-wrap section-gap" id="trendSection">
+        <div class="section-head">
+          <h2>В тренде</h2>
+          <button class="link-btn" data-action="refresh-trending" type="button">Обновить</button>
+        </div>
+        <div class="list-card" id="homeTrending"></div>
+      </div>
+
+      <div class="w-wrap section-gap" id="homeEmpty" hidden>
+        <div class="empty-state">
+          <div class="duck" data-duck="fair"></div>
+          <h3>Пока тихо</h3>
+          <p>Найди первый трек — и здесь появится музыка для тебя.</p>
+          <button class="btn primary sm" data-go="search" type="button">Найти музыку</button>
+        </div>
+      </div>
+    </section>
+
+    <section class="screen" id="search" aria-label="Поиск">
+      <div class="top">
+        <div class="top-side"></div>
+        <div class="top-title">Поиск</div>
+        <div class="top-actions">
+          <button class="icon-btn glass" id="searchSettings" data-icon-button type="button" aria-label="Настройки">
+            <span class="icon-lottie settings-icon" data-icon-lottie="icons/settings.json" aria-hidden="true"></span>
+          </button>
+        </div>
+      </div>
+      <div class="lt"><h1>Поиск</h1></div>
+      <div class="search-wrap">
+        <label class="search glass">
+          <svg class="ic" aria-hidden="true"><use href="#i-search"/></svg>
+          <input id="q" type="search" inputmode="search" enterkeyhint="search" autocomplete="off" autocapitalize="off" spellcheck="false" placeholder="Артист, трек или альбом" aria-label="Поиск музыки">
+          <button class="search-clear" id="searchClear" type="button" aria-label="Очистить" hidden><svg class="ic"><use href="#i-close"/></svg></button>
+        </label>
+      </div>
+      <div class="chips-wrap" id="searchChips"></div>
+      <div class="w-wrap" id="searchBody">
+        <div class="empty-state" id="searchStart">
+          <div class="duck" data-duck="moderation"></div>
+          <h3>Что послушаем?</h3>
+          <p>Введи название трека или исполнителя. Можно выбрать настроение на главной.</p>
+        </div>
+        <div class="list-card" id="searchResults" hidden></div>
+        <div class="empty-state" id="searchEmpty" hidden>
+          <div class="duck" data-duck="moderation"></div>
+          <h3>Ничего не нашлось</h3>
+          <p>Попробуй другое название, исполнителя или запрос покороче.</p>
+        </div>
+      </div>
+    </section>
+
+    <section class="screen" id="library" aria-label="Медиатека">
+      <div class="top">
+        <div class="top-side"></div>
+        <div class="top-title">Медиатека</div>
+        <div class="top-actions">
+          <button class="icon-btn glass" id="libSettings" data-icon-button type="button" aria-label="Настройки">
+            <span class="icon-lottie settings-icon" data-icon-lottie="icons/settings.json" aria-hidden="true"></span>
+          </button>
+        </div>
+      </div>
+      <div class="lt">
+        <h1 id="libTitle">Медиатека</h1>
+        <button class="av-btn" id="libAdd" type="button" aria-label="Новый плейлист"><svg class="ic"><use href="#i-plus"/></svg></button>
+      </div>
+      <div class="segmented" id="libTabs" role="tablist">
+        <span class="seg-thumb" aria-hidden="true"></span>
+        <button class="on" data-libtab="likes" role="tab" aria-selected="true">Любимые</button>
+        <button data-libtab="recent" role="tab" aria-selected="false">Недавние</button>
+        <button data-libtab="playlists" role="tab" aria-selected="false">Плейлисты</button>
+      </div>
+      <div class="w-wrap" id="libBody"></div>
+    </section>
+
+    <section class="screen" id="profile" aria-label="Профиль">
+      <div class="profile-cover">
+        <div class="profile-glow"></div>
+        <button class="icon-btn glass profile-settings" id="profileSettings" data-icon-button type="button" aria-label="Настройки">
+          <span class="icon-lottie settings-icon" data-icon-lottie="icons/settings.json" aria-hidden="true"></span>
+        </button>
+      </div>
+      <div class="profile-card">
+        <div class="profile-avatar" id="profileAvatar"><span>?</span></div>
+        <div class="profile-name" id="profileName">Гость</div>
+        <div class="profile-sub" id="profileSub">Telegram-аккаунт</div>
+        <div class="profile-stats" id="profileStats"></div>
+        <div class="profile-actions">
+          <button class="btn primary sm" id="newPlaylistBtn" type="button"><svg class="ic"><use href="#i-plus"/></svg> Плейлист</button>
+          <button class="icon-btn glass" id="profileShare" type="button" aria-label="Поделиться профилем"><svg class="ic"><use href="#i-share"/></svg></button>
+          <button class="icon-btn glass" id="profileLogout" type="button" aria-label="Выйти"><svg class="ic"><use href="#i-logout"/></svg></button>
+        </div>
+      </div>
+
+      <div class="w-wrap section-gap">
+        <div class="section-head"><h2>Мои плейлисты</h2><button class="link-btn" data-go="library" data-libtab="playlists" type="button">Все</button></div>
+        <div class="list-card" id="profilePlaylists"></div>
+      </div>
+
+      <div class="w-wrap section-gap">
+        <div class="section-head"><h2>Топ слушателей</h2><button class="link-btn" id="refreshBoard" type="button">Обновить</button></div>
+        <div class="list-card" id="leaderboard"></div>
+      </div>
+
+      <div class="w-wrap section-gap">
+        <div class="list-card">
+          <button class="row" id="aboutBtn" type="button">
+            <span class="row-ic blue"><svg class="ic"><use href="#i-info"/></svg></span>
+            <span class="row-main"><span class="row-name">О MP3ier</span><span class="row-meta">Версия 8 · открытые источники</span></span>
+            <svg class="ic chev"><use href="#i-chev-r"/></svg>
+          </button>
+        </div>
+      </div>
+    </section>
+
+  </main>
+
+  <div class="mini" id="mini" hidden>
+    <button class="mini-open" id="miniOpen" type="button" aria-label="Открыть плеер">
+      <span class="mini-cover" id="miniCover"><svg class="ic"><use href="#i-music"/></svg></span>
+      <span class="mini-info"><b id="miniTitle">—</b><span id="miniArtist"></span></span>
+    </button>
+    <button class="mini-btn" id="miniLike" type="button" aria-label="Нравится"><svg class="ic"><use href="#i-heart"/></svg></button>
+    <button class="mini-btn" id="miniPlay" type="button" aria-label="Играть"><svg class="ic"><use href="#i-play"/></svg></button>
+    <button class="mini-btn" id="miniNext" type="button" aria-label="Следующий"><svg class="ic"><use href="#i-next"/></svg></button>
+    <span class="mini-progress" id="miniProgress"></span>
+  </div>
+
+  <nav class="tabbar glass" id="tabbar" aria-label="Навигация">
+    <span class="lens" aria-hidden="true"></span>
+    <button class="on" data-go="home" type="button"><span class="icon-lottie tab-icon" data-icon-lottie="icons/home.json" aria-hidden="true"></span><span>Главная</span></button>
+    <button data-go="search" type="button"><span class="icon-lottie tab-icon" data-icon-lottie="icons/search.json" aria-hidden="true"></span><span>Поиск</span></button>
+    <button data-go="library" type="button"><span class="icon-lottie tab-icon" data-icon-lottie="icons/mediateka.json" aria-hidden="true"></span><span>Медиатека</span></button>
+    <button data-go="profile" type="button"><span class="tab-avatar" id="tabAvatar">?</span><span>Профиль</span></button>
+  </nav>
+
+  <div class="player" id="player" aria-hidden="true">
+    <div class="player-bg" id="playerBg"></div>
+    <div class="player-scrim"></div>
+    <div class="player-inner">
+      <div class="player-top">
+        <button class="icon-btn glass" id="playerClose" type="button" aria-label="Закрыть"><svg class="ic"><use href="#i-chev-l"/></svg></button>
+        <div class="player-kicker">Сейчас играет</div>
+        <button class="icon-btn glass" id="playerMore" type="button" aria-label="Действия"><svg class="ic"><use href="#i-more"/></svg></button>
+      </div>
+      <div class="player-art" id="playerArt"><svg class="ic"><use href="#i-music"/></svg></div>
+      <div class="player-meta">
+        <div class="player-title" id="playerTitle">—</div>
+        <div class="player-artist" id="playerArtist"></div>
+      </div>
+      <div class="player-seek">
+        <input id="seek" type="range" min="0" max="1000" value="0" step="1" aria-label="Перемотка">
+        <div class="player-times"><span id="timeNow">0:00</span><span id="timeAll">0:00</span></div>
+      </div>
+      <div class="player-controls">
+        <button class="player-small" id="playerShuffle" type="button" aria-label="Перемешать"><svg class="ic"><use href="#i-shuffle"/></svg></button>
+        <button class="player-mid" id="playerPrev" type="button" aria-label="Предыдущий"><svg class="ic"><use href="#i-prev"/></svg></button>
+        <button class="player-play" id="playerPlay" type="button" aria-label="Играть"><svg class="ic"><use href="#i-play"/></svg></button>
+        <button class="player-mid" id="playerNext" type="button" aria-label="Следующий"><svg class="ic"><use href="#i-next"/></svg></button>
+        <button class="player-small" id="playerRepeat" type="button" aria-label="Повтор"><svg class="ic"><use href="#i-repeat"/></svg></button>
+      </div>
+      <div class="player-actions">
+        <button class="player-action" id="playerLike" type="button"><svg class="ic"><use href="#i-heart"/></svg><span>Нравится</span></button>
+        <button class="player-action" id="playerLyrics" type="button"><svg class="ic"><use href="#i-lyrics"/></svg><span>Текст</span></button>
+        <button class="player-action" id="playerAdd" type="button"><svg class="ic"><use href="#i-plus"/></svg><span>В плейлист</span></button>
+        <button class="player-action" id="playerShare" type="button"><svg class="ic"><use href="#i-share"/></svg><span>Поделиться</span></button>
+      </div>
+      <div class="player-queue" id="playerQueue"></div>
+    </div>
+  </div>
+
+  <div class="sheet" id="sheet" aria-hidden="true">
+    <div class="sheet-dim" data-close="sheet"></div>
+    <div class="sheet-card" role="dialog" aria-modal="true" aria-labelledby="sheetTitle">
+      <div class="sheet-grab"></div>
+      <div class="sheet-head"><b id="sheetTitle">Заголовок</b><button class="icon-btn" id="sheetClose" type="button" aria-label="Закрыть"><svg class="ic"><use href="#i-close"/></svg></button></div>
+      <div class="sheet-body" id="sheetBody"></div>
+    </div>
+  </div>
+
+  <div class="settings" id="settings" aria-hidden="true">
+    <div class="settings-head">
+      <button class="icon-btn glass" id="settingsBack" type="button" aria-label="Назад"><svg class="ic"><use href="#i-chev-l"/></svg></button>
+      <b>Настройки</b>
+      <span class="settings-head-sp"></span>
+    </div>
+    <div class="settings-tabs" id="settingsTabs" role="tablist">
+      <button class="on" data-stab="0" role="tab" aria-selected="true">Основное</button>
+      <button data-stab="1" role="tab" aria-selected="false">Плеер</button>
+      <button data-stab="2" role="tab" aria-selected="false">Данные</button>
+      <button data-stab="3" role="tab" aria-selected="false">О приложении</button>
+    </div>
+    <div class="settings-viewport">
+      <div class="settings-track" id="settingsTrack">
+        <section class="settings-pane">
+          <div class="settings-profile">
+            <div class="settings-avatar" id="setAvatar"><span>?</span></div>
+            <div><b id="setName">Гость</b><span id="setSub">Telegram-аккаунт</span></div>
+          </div>
+          <div class="group-title">Оформление</div>
+          <div class="group">
+            <div class="row"><span class="row-ic indigo"><svg class="ic"><use href="#i-sun"/></svg></span><span class="row-main"><span class="row-name">Светлая тема</span><span class="row-meta">День или ночь</span></span><button class="switch" data-setting="theme" type="button" aria-label="Светлая тема"></button></div>
+            <div class="row"><span class="row-ic orange"><svg class="ic"><use href="#i-sparkle"/></svg></span><span class="row-main"><span class="row-name">Анимации</span><span class="row-meta">Плавные переходы</span></span><button class="switch on" data-setting="anim" type="button" aria-label="Анимации"></button></div>
+          </div>
+          <div class="group-title">Основное</div>
+          <div class="group">
+            <button class="row" data-go="profile" type="button"><span class="row-ic blue"><svg class="ic"><use href="#i-user"/></svg></span><span class="row-main"><span class="row-name">Профиль</span><span class="row-meta">Аккаунт и статистика</span></span><svg class="ic chev"><use href="#i-chev-r"/></svg></button>
+            <button class="row" data-action="bot" type="button"><span class="row-ic cyan"><svg class="ic"><use href="#i-telegram"/></svg></span><span class="row-main"><span class="row-name">Бот MP3ier</span><span class="row-meta" id="botLabel">Открыть в Telegram</span></span><svg class="ic chev"><use href="#i-chev-r"/></svg></button>
+          </div>
+        </section>
+
+        <section class="settings-pane">
+          <div class="group-title">Воспроизведение</div>
+          <div class="group">
+            <div class="row"><span class="row-ic red"><svg class="ic"><use href="#i-wave"/></svg></span><span class="row-main"><span class="row-name">Прогресс в мини-плеере</span><span class="row-meta">Полоса воспроизведения</span></span><button class="switch on" data-setting="progress" type="button" aria-label="Прогресс"></button></div>
+            <div class="row"><span class="row-ic green"><svg class="ic"><use href="#i-next"/></svg></span><span class="row-main"><span class="row-name">Автопереход</span><span class="row-meta">Следующий трек сам</span></span><button class="switch on" data-setting="autonext" type="button" aria-label="Автопереход"></button></div>
+            <div class="row"><span class="row-ic indigo"><svg class="ic"><use href="#i-shuffle"/></svg></span><span class="row-main"><span class="row-name">Перемешивание</span><span class="row-meta">Случайный порядок</span></span><button class="switch" data-setting="shuffle" type="button" aria-label="Перемешивание"></button></div>
+          </div>
+          <div class="group-title">Качество</div>
+          <div class="group">
+            <div class="row"><span class="row-ic blue"><svg class="ic"><use href="#i-music"/></svg></span><span class="row-main"><span class="row-name">Битрейт</span><span class="row-meta">Максимальный доступный</span></span><span class="row-val">Auto</span></div>
+            <div class="row"><span class="row-ic purple"><svg class="ic"><use href="#i-repeat"/></svg></span><span class="row-main"><span class="row-name">Повтор</span><span class="row-meta">Повторять очередь</span></span><button class="switch" data-setting="repeat" type="button" aria-label="Повтор"></button></div>
+          </div>
+        </section>
+
+        <section class="settings-pane">
+          <div class="group-title">Хранилище</div>
+          <div class="group">
+            <button class="row" data-action="clear-recent" type="button"><span class="row-ic orange"><svg class="ic"><use href="#i-clock"/></svg></span><span class="row-main"><span class="row-name">История поиска</span><span class="row-meta">Запросы на этом устройстве</span></span><span class="row-val">Очистить</span></button>
+            <button class="row" data-action="clear-cache" type="button"><span class="row-ic gray"><svg class="ic"><use href="#i-trash"/></svg></span><span class="row-main"><span class="row-name">Кэш приложения</span><span class="row-meta">Локальные настройки</span></span><span class="row-val">Очистить</span></button>
+          </div>
+          <div class="group-title">Соединение</div>
+          <div class="group">
+            <button class="row" data-action="health" type="button"><span class="row-ic green"><svg class="ic"><use href="#i-refresh"/></svg></span><span class="row-main"><span class="row-name">Проверить источники</span><span class="row-meta" id="healthLabel">Audius, YouTube, Archive…</span></span><span class="row-val" id="healthVal">Проверить</span></button>
+          </div>
+          <div class="group-title">Аккаунт</div>
+          <div class="group">
+            <button class="row" data-action="logout" type="button"><span class="row-ic red"><svg class="ic"><use href="#i-logout"/></svg></span><span class="row-main"><span class="row-name">Выйти из аккаунта</span><span class="row-meta">Завершить сессию</span></span><svg class="ic chev"><use href="#i-chev-r"/></svg></button>
+          </div>
+        </section>
+
+        <section class="settings-pane">
+          <div class="about-card">
+            <img src="assets/mp3ier-mark.svg" alt="" width="72" height="72">
+            <b>MP3ier</b>
+            <span>Версия 8 · музыка из открытых источников</span>
+          </div>
+          <div class="group-title">Источники</div>
+          <div class="group">
+            <div class="row"><span class="row-ic red">A</span><span class="row-main"><span class="row-name">Audius</span><span class="row-meta">Быстрый CDN</span></span><span class="dot on"></span></div>
+            <div class="row"><span class="row-ic red"><svg class="ic"><use href="#i-play"/></svg></span><span class="row-main"><span class="row-name">YouTube</span><span class="row-meta">Через yt-dlp-прокси</span></span><span class="dot on"></span></div>
+            <div class="row"><span class="row-ic gray">IA</span><span class="row-main"><span class="row-name">Internet Archive</span><span class="row-meta">Открытая музыка</span></span><span class="dot on"></span></div>
+            <div class="row"><span class="row-ic purple">M</span><span class="row-main"><span class="row-name">MusicBrainz</span><span class="row-meta">ISRC и метаданные</span></span><span class="dot on"></span></div>
+          </div>
+          <div class="group">
+            <button class="row" data-action="bot" type="button"><span class="row-ic cyan"><svg class="ic"><use href="#i-telegram"/></svg></span><span class="row-main"><span class="row-name">Открыть бота</span><span class="row-meta" id="botLabel2">@mp3_gay</span></span><svg class="ic chev"><use href="#i-chev-r"/></svg></button>
+          </div>
+        </section>
+      </div>
+    </div>
+  </div>
+
+  <div class="toast" id="toast" role="status" aria-live="polite"></div>
+</div>
+
+<script type="module" src="app.js?v=10-1796427381"></script>
+</body>
+</html>
