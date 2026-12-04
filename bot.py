@@ -1,0 +1,6344 @@
+"""MP3ier: Telegram-бот и Mini App для поиска и прослушивания музыки.
+
+Единственный источник — Yandex Music через OAuth-токен и пул RU-прокси.
+Поиск, «Моя волна», стриминг и скачивание идут через один клиент
+`YandexMusicClient`; при сбое прокси автоматически переключается на следующий.
+
+Все HTTP-клиенты синхронные (`requests`), поэтому сетевые вызовы уходят в
+`asyncio.to_thread`, чтобы не блокировать event loop aiogram.
+
+Инлайн-режим: @mp3ier_bot {запрос} — список треков; нажатие:
+  • трек уже отправлялся ботом (есть file_id) → аудио прилетает мгновенно;
+  • новый трек → карточка с диплинком «🎧 Найти трек по названию»
+    (https://t.me/<bot>?start=t<ID>) — по клику бот в ЛС качает и присылает MP3,
+    file_id кэшируется, дальше в инлайне этот трек уже отдаётся сразу файлом.
+"""
+
+import ast
+import asyncio
+import base64
+from concurrent.futures import ThreadPoolExecutor, as_completed
+import hashlib
+import hmac
+import html
+import io
+import json
+import logging
+import os
+import re
+import secrets
+import shutil
+import sqlite3
+import subprocess
+import tempfile
+import threading
+import time
+import xml.etree.ElementTree as ET
+from collections import deque
+from pathlib import Path
+from urllib.parse import parse_qsl, quote, urljoin
+
+import requests
+from aiohttp import web
+from aiogram import Bot, Dispatcher, F
+from aiogram.client.default import DefaultBotProperties
+from aiogram.enums import ChatAction
+from aiogram.filters import Command, CommandObject, CommandStart
+from aiogram.types import (
+    CallbackQuery,
+    FSInputFile,
+    InlineKeyboardButton,
+    InlineKeyboardMarkup,
+    InlineQuery,
+    InlineQueryResultArticle,
+    InlineQueryResultAudio,
+    InlineQueryResultCachedAudio,
+    InputTextMessageContent,
+    MenuButtonWebApp,
+    Message,
+    WebAppInfo,
+)
+
+# ====================== КОНФИГ ======================
+
+def _proxy_list(raw: str) -> list[str]:
+    out: list[str] = []
+    for part in re.split(r"[\s,;]+", raw or ""):
+        part = part.strip()
+        if not part:
+            continue
+        if "://" not in part:
+            part = "http://" + part
+        if part.startswith(("http://", "https://")):
+            out.append(part)
+    return list(dict.fromkeys(out))
+
+
+BOT_TOKEN = os.getenv("BOT_TOKEN", "")
+AUDIUS_API_KEY = os.getenv("AUDIUS_API_KEY", "")
+AUDIUS_BEARER = os.getenv("AUDIUS_API_BEARER", "")
+AUDIUS_BASE_URL = os.getenv("AUDIUS_BASE_URL", "https://api.audius.co/v1")
+
+JAMENDO_CLIENT_ID = os.getenv("JAMENDO_CLIENT_ID", "")
+JAMENDO_BASE_URL = os.getenv("JAMENDO_BASE_URL", "https://api.jamendo.com/v3.0")
+
+FREETOUSE_BASE_URL = os.getenv("FREETOUSE_BASE_URL", "https://api.freetouse.com/v3")
+
+# Бесплатные каталоги без ключей (полные треки + обложки).
+JIOSAAVN_BASE_URL = os.getenv("JIOSAAVN_BASE_URL", "https://www.jiosaavn.com/api.php")
+KUWO_SEARCH_URL = os.getenv("KUWO_SEARCH_URL", "https://search.kuwo.cn/r.s")
+KUWO_STREAM_URL = os.getenv("KUWO_STREAM_URL", "https://antiserver.kuwo.cn/anti.s")
+OPENVERSE_BASE_URL = os.getenv("OPENVERSE_BASE_URL", "https://api.openverse.org/v1")
+CCMIXTER_BASE_URL = os.getenv("CCMIXTER_BASE_URL", "https://ccmixter.org/api/query")
+INTERNET_ARCHIVE_BASE_URL = os.getenv("INTERNET_ARCHIVE_BASE_URL", "https://archive.org")
+COMMONS_API_URL = os.getenv("COMMONS_API_URL", "https://commons.wikimedia.org/w/api.php")
+DYDKI_BASE_URL = os.getenv("DYDKI_BASE_URL", "https://dydki.net/").rstrip("/")
+DYDKI_READER_URL = os.getenv("DYDKI_READER_URL", "https://r.jina.ai/http://dydki.net/")
+
+# Метаданные: MusicBrainz (без ключа), Last.fm (ключ), Discogs (токен).
+MUSICBRAINZ_BASE_URL = os.getenv("MUSICBRAINZ_BASE_URL", "https://musicbrainz.org/ws/2")
+MUSICBRAINZ_USER_AGENT = os.getenv(
+    "MUSICBRAINZ_USER_AGENT", "MP3ier/1.0 ( https://airis-cm.ru/music/ )",
+)
+LASTFM_API_KEY = os.getenv("LASTFM_API_KEY", "")
+LASTFM_BASE_URL = os.getenv("LASTFM_BASE_URL", "https://ws.audioscrobbler.com/2.0")
+DISCOGS_TOKEN = os.getenv("DISCOGS_TOKEN", "") or os.getenv("DISCOGS_API_KEY", "")
+DISCOGS_BASE_URL = os.getenv("DISCOGS_BASE_URL", "https://api.discogs.com")
+
+# Поисковый «организм»: мягкий/жёсткий дедлайны (сек).
+ORGANISM_SOFT_DEADLINE = float(os.getenv("ORGANISM_SOFT_DEADLINE", "3.0"))
+ORGANISM_HARD_DEADLINE = float(os.getenv("ORGANISM_HARD_DEADLINE", "8.0"))
+
+# Yandex Music: OAuth-токен + пул российских HTTP(S)-прокси. API отвечает 451
+# с не-RU адресов, поэтому все запросы идут через прокси с фейловером.
+YANDEX_MUSIC_TOKEN = os.getenv("YANDEX_MUSIC_TOKEN", "")
+YANDEX_PROXIES = _proxy_list(os.getenv("YANDEX_PROXIES", ""))
+YANDEX_MUSIC_CLIENT = os.getenv("YANDEX_MUSIC_CLIENT", "YandexMusicAndroid/24023621")
+YANDEX_API_TIMEOUT = float(os.getenv("YANDEX_API_TIMEOUT", "12"))
+YANDEX_PROXY_COOLDOWN = int(os.getenv("YANDEX_PROXY_COOLDOWN", "90"))
+
+# VK: неофициальный audio API. Без токена провайдер отключён.
+VK_ACCESS_TOKEN = os.getenv("VK_ACCESS_TOKEN", "")
+VK_USER_AGENT = os.getenv(
+    "VK_USER_AGENT",
+    "KateMobileAndroid/56.1 lite-488 (Android 11; SDK 30; arm64-v8a; unknown; ru)",
+)
+VK_API_VERSION = os.getenv("VK_API_VERSION", "5.95")
+VK_BASE_URL = os.getenv("VK_BASE_URL", "https://api.vk.com/method")
+
+# YouTube через yt-dlp: полные треки мейнстрима без ключей (нужен бинарь yt-dlp + ffmpeg).
+YTDLP_BIN = os.getenv("YTDLP_BIN", "yt-dlp")
+YOUTUBE_ENABLED = os.getenv("YOUTUBE_ENABLED", "1") not in ("0", "false", "no", "")
+
+DB_PATH = os.getenv("MUSIC_DB", os.getenv("AUDIUS_DB", os.getenv("YM_DB", "/root/ymusic_bot/tracks.db")))
+BASE_DIR = Path(__file__).resolve().parent
+
+# Mini App
+WEBAPP_DIR = BASE_DIR / "webapp"
+WEBAPP_HOST = os.getenv("WEBAPP_HOST", "127.0.0.1")
+WEBAPP_PORT = int(os.getenv("WEBAPP_PORT", "8091"))
+WEBAPP_URL = os.getenv("WEBAPP_URL", "").strip()
+DOWNLOAD_DIR = Path(
+    os.getenv("AUDIUS_DOWNLOAD_DIR", os.getenv("YM_DOWNLOAD_DIR", str(BASE_DIR / "tmp_downloads")))
+)
+DOWNLOAD_TTL = int(os.getenv("AUDIUS_DOWNLOAD_TTL", os.getenv("YM_DOWNLOAD_TTL", "300")))
+STREAM_CACHE_DIR = Path(os.getenv("YM_STREAM_CACHE_DIR", str(BASE_DIR / "stream_cache")))
+STREAM_CACHE_TTL = int(os.getenv("YM_STREAM_CACHE_TTL", "604800"))
+_YT_DIRECT_CACHE: dict[str, tuple[str, float]] = {}
+_YT_DIRECT_TTL = int(os.getenv("YM_YT_DIRECT_TTL", "3600"))
+WEB_RESULTS_LIMIT = int(os.getenv("AUDIUS_WEB_RESULTS", os.getenv("YM_WEB_RESULTS", "20")))
+WEBAPP_SESSION_SECRET = os.getenv("WEBAPP_SESSION_SECRET", "").strip()
+WEBAPP_SESSION_COOKIE = "ymusic_session"
+WEBAPP_SESSION_TTL = 30 * 24 * 60 * 60
+WEB_LOGIN_CODES: dict[str, dict] = {}
+WEB_LOGIN_CODE_TTL = 5 * 60
+WEB_AVATAR_CACHE: dict[int, tuple[bytes, str, float]] = {}
+WEB_AVATAR_TTL = 6 * 60 * 60
+_LISTEN_RECENT: dict[tuple[int, str], float] = {}
+
+# Пусто -> бот открыт для всех. Иначе — только перечисленные telegram id.
+ALLOWED_USERS = {
+    int(x) for x in re.split(r"[,\s]+", os.getenv("ALLOWED_USERS", "")) if x.strip().isdigit()
+}
+HUMY_ADMIN_ID = int(os.getenv("TELEGRAM_ADMIN_USER_ID", "7856557891"))
+
+RESULTS_LIMIT = 10
+INLINE_LIMIT = 10
+BOT_API_MAX = 50 * 1024 * 1024
+CACHE_TTL = 30 * 60
+
+logging.basicConfig(level=logging.INFO, format="%(asctime)s %(levelname)s %(name)s: %(message)s")
+log = logging.getLogger("ymusic_bot")
+
+_EMOJI_DEFAULT = {
+    "note": "<tg-emoji emoji-id=\"6030440409241488777\">🎵</tg-emoji>", "search": "<tg-emoji emoji-id=\"5388953246486269495\">📚</tg-emoji>", "fire": "<tg-emoji emoji-id=\"5458660222102945723\">🔥</tg-emoji>", "check": "<tg-emoji emoji-id=\"5404754074685966817\">✅</tg-emoji>", "cross": "<tg-emoji emoji-id=\"5985346521103604145\">❌</tg-emoji>",
+    "load": "<tg-emoji emoji-id=\"5386367538735104399\">⌛</tg-emoji>", "file": "<tg-emoji emoji-id=\"5433653135799228968\">📁</tg-emoji>", "note2": "<tg-emoji emoji-id=\"5330541850174457854\">🎶</tg-emoji>", "artist": "<tg-emoji emoji-id=\"5301237679155851799\">🎤</tg-emoji>", "clock": "<tg-emoji emoji-id=\"5440621591387980068\">🔜</tg-emoji>",
+}
+
+
+def _parse_emoji() -> dict[str, str]:
+    out: dict[str, str] = {}
+    for pair in re.split(r"[,\s]+", os.getenv("AUDIUS_EMOJI", os.getenv("YM_EMOJI", ""))):
+        if "=" in pair:
+            k, _, v = pair.partition("=")
+            if v.isdigit():
+                out[k.strip()] = f'<tg-emoji emoji-id="{v}">{_EMOJI_DEFAULT.get(k, "🎵")}</tg-emoji>'
+    return out
+
+
+_EMOJI: dict[str, str] = {}
+
+
+def E(code: str) -> str:
+    return _EMOJI.get(code, _EMOJI_DEFAULT.get(code, ""))
+
+
+# ====================== БД ТРЕКОВ ======================
+# audius_tracks: внутренний id (диплинки) + ключ provider:id + file_id.
+# sqlite — один файл; все обращения через лок (кроме lock-free чтений через
+# отдельные соединения, sqlite в WAL-режиме это спокойно переживает).
+
+_db_lock = threading.Lock()
+
+
+def _split_key(key: str) -> tuple[str, str]:
+    """'jamendo:12345' -> ('jamendo', '12345'). Старые id без префикса — Audius."""
+    provider, sep, native = str(key or "").partition(":")
+    if not sep or not native:
+        return "audius", str(key or "")
+    return provider, native
+
+
+def track_key(track: dict) -> str:
+    """Устойчивый ключ трека: 'provider:native_id'."""
+    key = str(track.get("key") or "")
+    if key:
+        return key
+    provider = str(track.get("provider") or "audius")
+    return f"{provider}:{track.get('id') or ''}"
+
+
+def db() -> sqlite3.Connection:
+    conn = sqlite3.connect(DB_PATH, timeout=15)
+    conn.execute("PRAGMA journal_mode=WAL")
+    return conn
+
+
+def db_init() -> None:
+    with _db_lock, db() as conn:
+        conn.execute(
+            """
+            CREATE TABLE IF NOT EXISTS audius_tracks (
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                track_id TEXT NOT NULL,
+                album_id TEXT NOT NULL DEFAULT '',
+                title TEXT NOT NULL,
+                artist TEXT NOT NULL,
+                duration_ms INTEGER DEFAULT 0,
+                file_id TEXT,
+                created INTEGER NOT NULL,
+                hits INTEGER NOT NULL DEFAULT 0
+            )
+            """
+        )
+        conn.execute(
+            "CREATE UNIQUE INDEX IF NOT EXISTS idx_audius_tracks_track"
+            " ON audius_tracks(track_id, album_id)"
+        )
+        conn.execute(
+            "CREATE INDEX IF NOT EXISTS idx_audius_tracks_hits ON audius_tracks(hits DESC)"
+        )
+        conn.execute(
+            """
+            CREATE TABLE IF NOT EXISTS user_listens (
+                user_id INTEGER NOT NULL,
+                track_id TEXT NOT NULL,
+                genre TEXT NOT NULL DEFAULT '',
+                artist TEXT NOT NULL DEFAULT '',
+                title TEXT NOT NULL DEFAULT '',
+                ts INTEGER NOT NULL
+            )
+            """
+        )
+        conn.execute(
+            "CREATE INDEX IF NOT EXISTS idx_user_listens_user"
+            " ON user_listens(user_id, ts DESC)"
+        )
+        conn.execute(
+            "CREATE INDEX IF NOT EXISTS idx_user_listens_genre"
+            " ON user_listens(user_id, genre)"
+        )
+        # Миграция старой схемы (только Audius) на составные ключи provider:id.
+        conn.execute(
+            "UPDATE audius_tracks SET track_id='audius:'||track_id"
+            " WHERE track_id NOT LIKE '%:%'"
+        )
+        conn.execute(
+            """
+            CREATE TABLE IF NOT EXISTS mp3ier_users (
+                id INTEGER PRIMARY KEY,
+                name TEXT NOT NULL DEFAULT '',
+                username TEXT NOT NULL DEFAULT '',
+                avatar TEXT NOT NULL DEFAULT '',
+                seconds INTEGER NOT NULL DEFAULT 0,
+                likes TEXT NOT NULL DEFAULT '[]',
+                playlists TEXT NOT NULL DEFAULT '[]',
+                history TEXT NOT NULL DEFAULT '[]',
+                updated INTEGER NOT NULL
+            )
+            """
+        )
+        conn.execute(
+            "CREATE INDEX IF NOT EXISTS idx_mp3ier_users_seconds"
+            " ON mp3ier_users(seconds DESC)"
+        )
+
+
+def _track_album_id(track: dict) -> str:
+    return str(track.get("album_id") or "")
+
+
+def ensure_track(track: dict) -> dict:
+    """Трек из результатов поиска -> строка БД (создаёт при первом появлении)."""
+    track_id = track_key(track)
+    album_id = _track_album_id(track)
+    title = track.get("title") or "?"
+    artist = artists_of(track)
+    duration_ms = int(track.get("duration_ms") or 0)
+    with _db_lock, db() as conn:
+        row = conn.execute(
+            "SELECT id, title, artist, duration_ms, file_id, hits FROM audius_tracks"
+            " WHERE track_id=? AND album_id=?",
+            (track_id, album_id),
+        ).fetchone()
+        if row:
+            return {"id": row[0], "title": row[1], "artist": row[2],
+                    "duration_ms": row[3], "file_id": row[4], "hits": row[5]}
+        cur = conn.execute(
+            "INSERT INTO audius_tracks(track_id, album_id, title, artist, duration_ms, file_id, created)"
+            " VALUES(?,?,?,?,?,NULL,?)",
+            (track_id, album_id, title, artist, duration_ms, int(time.time())),
+        )
+        return {"id": cur.lastrowid, "title": title, "artist": artist,
+                "duration_ms": duration_ms, "file_id": None, "hits": 0}
+
+
+def ensure_tracks(tracks: list[dict]) -> list[dict]:
+    """Батч-версия ensure_track: один коннект и одна транзакция на весь поиск
+    (10 треков = 1 лок + 1 запись вместо 10)."""
+    out: list[dict] = []
+    with _db_lock, db() as conn:
+        for track in tracks:
+            track_id = track_key(track)
+            album_id = _track_album_id(track)
+            title = track.get("title") or "?"
+            artist = artists_of(track)
+            duration_ms = int(track.get("duration_ms") or 0)
+            row = conn.execute(
+                "SELECT id, title, artist, duration_ms, file_id, hits FROM audius_tracks"
+                " WHERE track_id=? AND album_id=?",
+                (track_id, album_id),
+            ).fetchone()
+            if row:
+                out.append({"id": row[0], "title": row[1], "artist": row[2],
+                            "duration_ms": row[3], "file_id": row[4], "hits": row[5]})
+            else:
+                cur = conn.execute(
+                    "INSERT INTO audius_tracks(track_id, album_id, title, artist, duration_ms, file_id, created)"
+                    " VALUES(?,?,?,?,?,NULL,?)",
+                    (track_id, album_id, title, artist, duration_ms, int(time.time())),
+                )
+                out.append({"id": cur.lastrowid, "title": title, "artist": artist,
+                            "duration_ms": duration_ms, "file_id": None, "hits": 0})
+    return out
+
+
+def bump_hit(row_id: int) -> None:
+    """+1 к счётчику популярности трека (кэш топа инвалидируется)."""
+    try:
+        with _db_lock, db() as conn:
+            conn.execute("UPDATE audius_tracks SET hits = hits + 1 WHERE id=?", (row_id,))
+        TOP_CACHE.clear()
+    except Exception as e:
+        log.info("bump_hit failed: %s", e)
+
+
+def top_tracks(limit: int = 5) -> list[dict]:
+    with db() as conn:
+        rows = conn.execute(
+            "SELECT id, track_id, album_id, title, artist, duration_ms, file_id, hits"
+            " FROM audius_tracks WHERE hits > 0 ORDER BY hits DESC LIMIT ?",
+            (limit,),
+        ).fetchall()
+        return [
+            {"id": r[0], "track_id": r[1], "album_id": r[2], "title": r[3],
+             "artist": r[4], "duration_ms": r[5], "file_id": r[6], "hits": r[7]}
+            for r in rows
+        ]
+
+
+def _record_listen(user_id: int, track: dict) -> None:
+    """Сохраняет жанр прослушанного трека для персональной волны."""
+    genre = str(track.get("genre") or "").strip().lower()[:64]
+    if not genre:
+        return
+    key = (int(user_id), track_key(track))
+    now = time.time()
+    with _db_lock:
+        if _LISTEN_RECENT.get(key, 0.0) > now - 30:
+            return
+        _LISTEN_RECENT[key] = now
+        if len(_LISTEN_RECENT) > 5000:
+            cutoff = now - 300
+            for old_key, ts in list(_LISTEN_RECENT.items()):
+                if ts < cutoff:
+                    _LISTEN_RECENT.pop(old_key, None)
+        with db() as conn:
+            conn.execute(
+                "INSERT INTO user_listens(user_id, track_id, genre, artist, title, ts)"
+                " VALUES(?,?,?,?,?,?)",
+                (int(user_id), track_key(track), genre,
+                 str(track.get("artist") or "")[:256],
+                 str(track.get("title") or "")[:256], int(now)),
+            )
+            conn.execute(
+                "DELETE FROM user_listens WHERE user_id=?"
+                " AND rowid NOT IN (SELECT rowid FROM user_listens"
+                " WHERE user_id=? ORDER BY ts DESC LIMIT 400)",
+                (int(user_id), int(user_id)),
+            )
+
+
+def _top_genres(user_id: int, limit: int = 4) -> list[str]:
+    with db() as conn:
+        rows = conn.execute(
+            "SELECT genre, COUNT(*) AS n FROM user_listens"
+            " WHERE user_id=? AND genre<>'' GROUP BY genre"
+            " ORDER BY n DESC, MAX(ts) DESC LIMIT ?",
+            (int(user_id), max(1, limit)),
+        ).fetchall()
+    return [str(row[0]) for row in rows if row[0]]
+
+
+def _wave_available(user_id: int) -> bool:
+    return bool(_top_genres(user_id, 1))
+
+
+def _user_wave(user_id: int, limit: int = 10) -> list[dict]:
+    """Персональная волна: параллельные жанровые подборки с ротацией и разнообразием."""
+    genres = _top_genres(user_id, 4)
+    client = PROVIDERS.get("yandex")
+    if not genres or client is None:
+        return []
+
+    with db() as conn:
+        recent_rows = conn.execute(
+            "SELECT track_id, artist FROM user_listens"
+            " WHERE user_id=? ORDER BY ts DESC LIMIT 60",
+            (int(user_id),),
+        ).fetchall()
+    recently_played = {str(row[0]) for row in recent_rows if row[0]}
+    recent_artists = {
+        str(row[1]).strip().casefold()
+        for row in recent_rows[:20]
+        if row[1]
+    }
+
+    def fetch(genre: str) -> tuple[str, list[dict]]:
+        try:
+            return genre, client.wave_genre(genre, max(8, limit))
+        except Exception as exc:
+            log.info("Yandex genre wave %s failed: %s", genre, exc)
+            return genre, []
+
+    buckets: dict[str, list[dict]] = {}
+    workers = min(4, len(genres))
+    with ThreadPoolExecutor(max_workers=workers, thread_name_prefix="wave") as pool:
+        futures = [pool.submit(fetch, genre) for genre in genres]
+        try:
+            for future in as_completed(futures, timeout=24):
+                try:
+                    genre, tracks = future.result()
+                    buckets[genre] = tracks or []
+                except Exception as exc:
+                    log.info("Yandex wave worker failed: %s", exc)
+        except TimeoutError:
+            log.info("Yandex wave lookup timed out; using completed genre results")
+
+    # Round-robin across genres avoids returning ten near-identical tracks
+    # from the first genre in the user's listening history.
+    out: list[dict] = []
+    seen: set[str] = set()
+    seen_artists: set[str] = set()
+    max_depth = max((len(items) for items in buckets.values()), default=0)
+
+    def add_track(track: dict, allow_recent_artist: bool = False) -> None:
+        if len(out) >= limit or not isinstance(track, dict):
+            return
+        if not track.get("playable", True) or int(track.get("duration_ms") or 0) < 45000:
+            return
+        key = track_key(track)
+        if not key or key in seen or key in recently_played:
+            return
+        artist = str(track.get("artist") or "").strip().casefold()
+        if artist and (artist in seen_artists or (not allow_recent_artist and artist in recent_artists)):
+            return
+        seen.add(key)
+        if artist:
+            seen_artists.add(artist)
+        out.append(track)
+
+    for depth in range(max_depth):
+        for genre in genres:
+            items = buckets.get(genre) or []
+            if depth < len(items):
+                add_track(items[depth])
+                if len(out) >= limit:
+                    return out
+
+    # If the user has listened to most of the candidates, relax only the
+    # recent-artist exclusion; still never repeat a track from recent history.
+    if len(out) < min(5, limit):
+        for depth in range(max_depth):
+            for genre in genres:
+                items = buckets.get(genre) or []
+                if depth < len(items):
+                    add_track(items[depth], allow_recent_artist=True)
+                    if len(out) >= limit:
+                        return out
+    return out
+
+
+def track_row_by_deep_id(deep_id: str) -> dict | None:
+    """'t123' -> строка БД (для /start-диплинка)."""
+    if not re.fullmatch(r"t\d+", deep_id):
+        return None
+    num = int(deep_id[1:])
+    with db() as conn:
+        row = conn.execute(
+            "SELECT id, track_id, album_id, title, artist, duration_ms, file_id"
+            " FROM audius_tracks WHERE id=?",
+            (num,),
+        ).fetchone()
+    if not row:
+        return None
+    return {
+        "id": row[0], "track_id": row[1], "album_id": row[2],
+        "title": row[3], "artist": row[4], "duration_ms": row[5],
+        "file_id": row[6],
+    }
+
+
+def track_row_by_id(row_id: int) -> dict | None:
+    """Строка БД по внутреннему id (Mini App -> подготовка файла)."""
+    with db() as conn:
+        row = conn.execute(
+            "SELECT id, track_id, album_id, title, artist, duration_ms, file_id"
+            " FROM audius_tracks WHERE id=?",
+            (row_id,),
+        ).fetchone()
+    if not row:
+        return None
+    return {
+        "id": row[0], "track_id": row[1], "album_id": row[2],
+        "title": row[3], "artist": row[4], "duration_ms": row[5],
+        "file_id": row[6],
+    }
+
+
+def set_file_id(row_id: int, file_id: str) -> None:
+    with _db_lock, db() as conn:
+        conn.execute("UPDATE audius_tracks SET file_id=? WHERE id=?", (file_id, row_id))
+
+
+def cover_url(track: dict, size: str = "480x480") -> str | None:
+    art = track.get("artwork") or {}
+    if not art:
+        return None
+    return art.get(size) or art.get("480x480") or art.get("1000x1000") or art.get("150x150")
+
+
+def inline_thumbnail_url(track: dict) -> str | None:
+    """Telegram inline ждёт JPEG; webp-обложки FreeToUse не отдаём."""
+    url = cover_url(track, "480x480")
+    if not url:
+        return None
+    path = url.lower().split("?", 1)[0]
+    return None if path.endswith(".webp") else url
+
+
+# ====================== СЕРВИС ======================
+
+SEARCHES: dict[str, dict] = {}
+PROVIDERS: dict[str, object] = {}
+BOT_USERNAME: str = ""
+_BOT = None  # экземпляр aiogram.Bot для отправки аудио из Mini App
+
+# ПЕРФ: кэш поисковых выдач (одинаковые запросы не дёргают API),
+# кэш топа и кэш прямых ссылок (подписанные ссылки живут недолго — держим 10 мин).
+SEARCH_CACHE: dict[str, tuple] = {}
+WEB_SEARCH_CACHE: dict[str, tuple] = {}
+WEB_WAVE_CACHE: dict[str, tuple] = {}
+WEB_SUGGEST_CACHE: dict[str, tuple] = {}
+WEB_LYRICS_CACHE: dict[str, tuple] = {}
+SEARCH_CACHE_TTL = 300
+TOP_CACHE: dict[str, tuple] = {}
+TOP_CACHE_TTL = 60
+LINK_CACHE: dict[str, tuple] = {}
+LINK_CACHE_TTL = 600
+_CAPS = 512
+
+
+def _cache_put(store: dict, key: str, value, ttl: int) -> None:
+    if len(store) > _CAPS:
+        now = time.time()
+        for k in [k for k, v in store.items() if now - v[1] > ttl]:
+            store.pop(k, None)
+        if len(store) > _CAPS:
+            store.clear()
+    store[key] = (value, time.time())
+
+
+def _cache_get(store: dict, key: str, ttl: int):
+    rec = store.get(key)
+    if not rec:
+        return None
+    value, ts = rec
+    if time.time() - ts > ttl:
+        store.pop(key, None)
+        return None
+    return value
+
+
+def is_allowed(user_id: int) -> bool:
+    return not ALLOWED_USERS or user_id in ALLOWED_USERS
+
+
+def cleanup_cache() -> None:
+    now = time.time()
+    for tok, rec in list(SEARCHES.items()):
+        if now - rec["ts"] > CACHE_TTL:
+            SEARCHES.pop(tok, None)
+
+
+def human_duration(ms: int | None) -> str:
+    if not ms:
+        return "—"
+    total = ms // 1000
+    return f"{total // 60}:{total % 60:02d}"
+
+
+def safe_name(name: str) -> str:
+    name = re.sub(r'[<>:"/\\|?*\x00-\x1f]+', "_", name).strip(" .")
+    return (name or "track")[:120]
+
+
+def artists_of(track: dict) -> str:
+    return track.get("artist") or "—"
+
+
+def track_label(track: dict) -> str:
+    return f"{artists_of(track)} — {track.get('title') or '?'}"
+
+
+def results_kb(token: str, tracks: list) -> InlineKeyboardMarkup:
+    rows = []
+    for i, t in enumerate(tracks):
+        label = track_label(t)
+        if len(label) > 58:
+            label = label[:57] + "…"
+        rows.append([InlineKeyboardButton(text=f"{i + 1}. {label}", callback_data=f"pick:{token}:{i}")])
+    return InlineKeyboardMarkup(inline_keyboard=rows)
+
+
+def info_text(title: str, body: str) -> str:
+    return f"{E('note')} <b>{title}</b>\n\n{body}"
+
+
+def deep_link(row_id: int) -> str:
+    return f"https://t.me/{BOT_USERNAME}?start=t{row_id}"
+
+
+def audio_caption(title: str, artist: str, dur: str, row_id: int) -> str:
+    return (
+        f"{E('check')} <b>{html.escape(title)}</b>\n"
+        f"{E('artist')} <i>{html.escape(artist)}</i>\n"
+        f"{E('clock')} <code>{dur}</code>\n\n"
+        f"{E('file')} <a href=\"{deep_link(row_id)}\">Найти трек по названию</a>"
+    )
+
+
+# ====================== ПРОВАЙДЕРЫ МУЗЫКИ ======================
+
+class MusicError(Exception):
+    pass
+
+
+class AudiusError(MusicError):
+    pass
+
+
+class AudiusAuthError(AudiusError):
+    pass
+
+
+class ProviderError(MusicError):
+    pass
+
+
+def _base_track(provider: str, native_id) -> dict:
+    """Пустой нормализованный трек с ключом 'provider:native_id'."""
+    native = str(native_id or "")
+    return {
+        "provider": provider,
+        "id": native,
+        "key": f"{provider}:{native}",
+        "title": "?",
+        "artist": "—",
+        "album": None,
+        "album_id": "",
+        "year": None,
+        "genre": None,
+        "isrc": None,
+        "popularity": 0,
+        "duration_ms": 0,
+        "artwork": {},
+        "stream_url": None,
+        "download_url": None,
+        "permalink": None,
+        "playable": False,
+        "preview": False,
+        "ext": "mp3",
+    }
+
+
+def _normalize_audius(raw: dict) -> dict:
+    """Сырой JSON Audius -> единый dict, с которым работает весь бот."""
+    user = raw.get("user") or {}
+    names = [
+        a.get("name") or a.get("handle")
+        for a in (raw.get("artists") or [])
+        if a.get("name") or a.get("handle")
+    ]
+    if not names:
+        name = user.get("name") or user.get("handle")
+        if name:
+            names = [name]
+    artist = ", ".join(dict.fromkeys(names)) or "—"
+
+    album = (raw.get("album_backlink") or {}).get("playlist_name")
+    release = str(raw.get("release_date") or raw.get("created_at") or "")
+    year = release[:4] if release[:4].isdigit() else None
+    stream = raw.get("stream") or {}
+    playable = (
+        bool(raw.get("is_streamable", True))
+        and not bool(raw.get("is_stream_gated", False))
+        and not bool(raw.get("is_delete", False))
+    )
+    track = _base_track("audius", raw.get("id") or raw.get("track_id"))
+    track.update({
+        "track_id": raw.get("track_id"),
+        "title": raw.get("title") or "?",
+        "artist": artist,
+        "album": album,
+        "year": year,
+        "genre": raw.get("genre"),
+        "isrc": (raw.get("isrc") or None),
+        "popularity": int(raw.get("play_count") or raw.get("favorite_count") or 0),
+        "duration_ms": int(raw.get("duration") or 0) * 1000,
+        "artwork": raw.get("artwork") or {},
+        "stream_url": stream.get("url"),
+        "permalink": raw.get("permalink"),
+        "playable": playable,
+    })
+    return track
+
+
+class AudiusClient:
+    name = "audius"
+
+    def __init__(self, base_url: str, bearer: str, api_key: str = ""):
+        self.base_url = base_url.rstrip("/")
+        self.api_key = api_key
+        self.session = requests.Session()
+        self.session.headers.update({
+            "Accept": "application/json",
+            "User-Agent": "ymusic_bot/2.0",
+        })
+        if bearer:
+            self.session.headers["Authorization"] = f"Bearer {bearer}"
+
+    def _request(self, path: str, params=None, **kwargs):
+        if self.api_key:
+            if params is None:
+                params = {"api_key": self.api_key}
+            elif isinstance(params, dict):
+                params = dict(params)
+                params.setdefault("api_key", self.api_key)
+            else:
+                params = list(params) + [("api_key", self.api_key)]
+        resp = self.session.get(self.base_url + path, params=params, timeout=20, **kwargs)
+        if resp.status_code in (401, 403):
+            raise AudiusAuthError(f"HTTP {resp.status_code}")
+        resp.raise_for_status()
+        return resp
+
+    def _json(self, path: str, params=None) -> dict:
+        return self._request(path, params).json()
+
+    def search(self, query: str, limit: int = 10) -> list[dict]:
+        payload = self._json("/tracks/search", {"query": query, "limit": limit})
+        return [
+            t for t in (_normalize_audius(raw) for raw in payload.get("data") or [])
+            if t["id"] and t["playable"]
+        ]
+
+    def trending(self, limit: int = 10) -> list[dict]:
+        payload = self._json("/tracks/trending", {"limit": limit})
+        return [
+            t for t in (_normalize_audius(raw) for raw in payload.get("data") or [])
+            if t["id"] and t["playable"]
+        ]
+
+    def get_track(self, track_id: str) -> dict | None:
+        if not track_id:
+            return None
+        try:
+            payload = self._json(f"/tracks/{track_id}")
+        except requests.HTTPError as e:
+            if e.response is not None and e.response.status_code == 404:
+                return None
+            raise
+        raw = payload.get("data")
+        if not raw:
+            return None
+        track = _normalize_audius(raw)
+        return track if track["id"] else None
+
+    def get_tracks(self, track_ids: list[str]) -> list[dict]:
+        ids = [str(tid) for tid in track_ids if tid]
+        if not ids:
+            return []
+        payload = self._json("/tracks", [("id", tid) for tid in ids])
+        by_id = {
+            t["id"]: t
+            for t in (_normalize_audius(raw) for raw in payload.get("data") or [])
+            if t["id"] and t["playable"]
+        }
+        return [by_id[tid] for tid in ids if tid in by_id]
+
+    def stream_url(self, track_id: str) -> str | None:
+        """Свежая подписанная ссылка на MP3 (редирект /stream)."""
+        try:
+            resp = self._request(f"/tracks/{track_id}/stream", allow_redirects=False)
+        except Exception as e:
+            log.info("stream resolve failed for %s: %s", track_id, e)
+            return None
+        if resp.status_code in (301, 302, 303, 307, 308):
+            return resp.headers.get("Location")
+        return resp.url if resp.ok else None
+
+    def resolve_stream(self, track: dict) -> str | None:
+        """Свежая ссылка на MP3 (ссылки из поиска быстро протухают)."""
+        track_id = track.get("id") or track.get("track_id")
+        if not track_id:
+            return None
+        return self.stream_url(str(track_id))
+
+    def download(self, url: str, dst: Path) -> None:
+        with self.session.get(url, stream=True, timeout=60, allow_redirects=True) as resp:
+            resp.raise_for_status()
+            ctype = (resp.headers.get("Content-Type") or "").lower()
+            if ctype and "audio" not in ctype and "octet-stream" not in ctype:
+                raise AudiusError(f"неожиданный Content-Type: {ctype}")
+            with dst.open("wb") as fh:
+                for chunk in resp.iter_content(chunk_size=256 * 1024):
+                    if chunk:
+                        fh.write(chunk)
+
+
+class JamendoClient:
+    name = "jamendo"
+
+    def __init__(self, client_id: str, base_url: str = JAMENDO_BASE_URL):
+        self.client_id = client_id
+        self.base_url = base_url.rstrip("/")
+        self.session = requests.Session()
+        self.session.headers.update({
+            "Accept": "application/json",
+            "User-Agent": "ymusic_bot/2.0",
+        })
+
+    def _request(self, path: str, params: dict) -> list[dict]:
+        params = dict(params)
+        params.update({"client_id": self.client_id, "format": "json"})
+        resp = self.session.get(self.base_url + path, params=params, timeout=20)
+        resp.raise_for_status()
+        try:
+            payload = resp.json()
+        except ValueError as e:
+            raise ProviderError(f"Jamendo: некорректный JSON: {e}") from e
+        headers = payload.get("headers") or {}
+        if headers.get("status") != "success":
+            raise ProviderError(headers.get("error_message") or "Jamendo: ошибка API")
+        return payload.get("results") or []
+
+    def search(self, query: str, limit: int = 10) -> list[dict]:
+        raw = self._request("/tracks/", {
+            "search": query,
+            "limit": limit,
+            "audioformat": "mp32",
+            "imagesize": "500",
+            "include": "musicinfo",
+        })
+        return [t for t in (self._normalize(r) for r in raw) if t["playable"]]
+
+    def get_track(self, track_id: str) -> dict | None:
+        if not track_id:
+            return None
+        raw = self._request("/tracks/", {
+            "id": track_id,
+            "audioformat": "mp32",
+            "imagesize": "500",
+            "include": "musicinfo",
+        })
+        if not raw:
+            return None
+        track = self._normalize(raw[0])
+        return track if track["playable"] else None
+
+    def get_tracks(self, track_ids: list[str]) -> list[dict]:
+        out: list[dict] = []
+        for tid in track_ids:
+            try:
+                track = self.get_track(tid)
+            except Exception as e:
+                log.info("Jamendo get_track(%s) failed: %s", tid, e)
+                continue
+            if track:
+                out.append(track)
+        return out
+
+    def resolve_stream(self, track: dict) -> str | None:
+        try:
+            fresh = self.get_track(str(track.get("id") or ""))
+        except Exception as e:
+            log.info("Jamendo resolve_stream failed: %s", e)
+            fresh = None
+        if fresh:
+            return fresh.get("download_url") or fresh.get("stream_url")
+        return track.get("download_url") or track.get("stream_url")
+
+    def _normalize(self, raw: dict) -> dict:
+        track = _base_track("jamendo", raw.get("id"))
+        image = raw.get("image") or raw.get("album_image") or ""
+        artwork = {}
+        if image:
+            artwork = {"150x150": image, "480x480": image, "1000x1000": image}
+        musicinfo = raw.get("musicinfo") or {}
+        genres = (musicinfo.get("tags") or {}).get("genres") or []
+        release = str(raw.get("releasedate") or "")
+        audio = raw.get("audio")
+        # audiodownload отдаёт MP3 с Content-Type: text/html — для inline и
+        # скачивания используем подписанный audio (audio/mpeg), при истечении
+        # токена resolve_stream() перезапрашивает трек.
+        track.update({
+            "title": raw.get("name") or "?",
+            "artist": raw.get("artist_name") or "—",
+            "album": raw.get("album_name") or None,
+            "album_id": str(raw.get("album_id") or ""),
+            "year": release[:4] if release[:4].isdigit() else None,
+            "genre": ", ".join(genres) or None,
+            "duration_ms": int(float(raw.get("duration") or 0) * 1000),
+            "artwork": artwork,
+            "stream_url": audio,
+            "download_url": None,
+            "permalink": raw.get("shareurl") or raw.get("shorturl"),
+            "playable": bool(audio),
+        })
+        return track
+
+
+class FreeToUseClient:
+    name = "ftu"
+
+    def __init__(self, base_url: str = FREETOUSE_BASE_URL):
+        self.base_url = base_url.rstrip("/")
+        self.session = requests.Session()
+        self.session.headers.update({
+            "Accept": "application/json",
+            "User-Agent": "ymusic_bot/2.0",
+        })
+
+    def _request(self, path: str, params: dict | None = None):
+        resp = self.session.get(self.base_url + path, params=params, timeout=20)
+        resp.raise_for_status()
+        try:
+            payload = resp.json()
+        except ValueError as e:
+            raise ProviderError(f"FreeToUse: некорректный JSON: {e}") from e
+        if not payload.get("ok", False):
+            raise ProviderError("FreeToUse: ошибка API")
+        return payload.get("data")
+
+    def search(self, query: str, limit: int = 10) -> list[dict]:
+        data = self._request("/music/tracks/search", {"query": query, "limit": limit}) or []
+        if isinstance(data, dict):
+            data = data.get("tracks") or data.get("items") or []
+        return [t for t in (self._normalize(r) for r in data) if t["playable"]]
+
+    def get_track(self, track_id: str) -> dict | None:
+        if not track_id:
+            return None
+        data = self._request(f"/music/tracks/{track_id}")
+        if isinstance(data, list):
+            data = data[0] if data else None
+        if not data:
+            return None
+        track = self._normalize(data)
+        return track if track["playable"] else None
+
+    def get_tracks(self, track_ids: list[str]) -> list[dict]:
+        out: list[dict] = []
+        for tid in track_ids:
+            try:
+                track = self.get_track(tid)
+            except Exception as e:
+                log.info("FreeToUse get_track(%s) failed: %s", tid, e)
+                continue
+            if track:
+                out.append(track)
+        return out
+
+    def resolve_stream(self, track: dict) -> str | None:
+        try:
+            fresh = self.get_track(str(track.get("id") or ""))
+        except Exception as e:
+            log.info("FreeToUse resolve_stream failed: %s", e)
+            fresh = None
+        if fresh:
+            return fresh.get("download_url") or fresh.get("stream_url")
+        return track.get("download_url") or track.get("stream_url")
+
+    def _normalize(self, raw: dict) -> dict:
+        track = _base_track("ftu", raw.get("id"))
+        names: list[str] = []
+        for item in raw.get("artists") or []:
+            name = None
+            if isinstance(item, (list, tuple)) and len(item) > 1 and isinstance(item[1], dict):
+                name = item[1].get("name")
+            elif isinstance(item, dict):
+                name = item.get("name")
+            if name:
+                names.append(name)
+        thumbs = raw.get("thumbnails") or {}
+        artwork = {}
+        if thumbs.get("sm"):
+            artwork["150x150"] = thumbs["sm"]
+        if thumbs.get("md"):
+            artwork["480x480"] = thumbs["md"]
+        if thumbs.get("lg") or thumbs.get("xl"):
+            artwork["1000x1000"] = thumbs.get("lg") or thumbs.get("xl")
+        files = raw.get("files") or {}
+        mp3 = files.get("mp3")
+        release = str(raw.get("release_date") or "")
+        track.update({
+            "title": raw.get("title") or "?",
+            "artist": ", ".join(dict.fromkeys(names)) or "—",
+            "album": raw.get("record_label") or None,
+            "year": release[:4] if release[:4].isdigit() else None,
+            "genre": raw.get("genre") or None,
+            "duration_ms": int(float(raw.get("duration") or 0) * 1000),
+            "artwork": artwork,
+            "stream_url": mp3,
+            "download_url": mp3,
+            "permalink": None,
+            "playable": bool(mp3),
+        })
+        return track
+
+
+def _parse_duration_ms(value) -> int:
+    """'5:20', '165.64', 203 -> миллисекунды."""
+    if value is None or value == "":
+        return 0
+    if isinstance(value, (int, float)):
+        return int(float(value) * 1000)
+    text = str(value).strip().replace(",", ".")
+    if not text:
+        return 0
+    try:
+        if ":" in text:
+            total = 0.0
+            for part in text.split(":"):
+                total = total * 60 + float(part)
+            return int(total * 1000)
+        return int(float(text) * 1000)
+    except (TypeError, ValueError):
+        return 0
+
+
+def _runs_text(obj) -> str:
+    if not isinstance(obj, dict):
+        return ""
+    if "simpleText" in obj:
+        return str(obj.get("simpleText") or "")
+    return "".join(
+        str(run.get("text") or "")
+        for run in (obj.get("runs") or [])
+        if isinstance(run, dict)
+    )
+
+
+def _clean_text(value) -> str:
+    text = html.unescape(str(value or ""))
+    text = text.replace("\\u0026", "&").replace("\\/", "/")
+    return text.replace("\xa0", " ").strip()
+
+
+def _parse_kuwo_json(text: str) -> dict:
+    """Kuwo отдаёт почти-JSON с одинарными кавычками и HTML-сущностями."""
+    text = (text or "").strip()
+    if not text:
+        return {}
+    try:
+        return json.loads(text)
+    except ValueError:
+        pass
+    try:
+        return ast.literal_eval(text)
+    except (ValueError, SyntaxError):
+        fixed = re.sub(r"\bnull\b", "None", text)
+        fixed = re.sub(r"\btrue\b", "True", fixed)
+        fixed = re.sub(r"\bfalse\b", "False", fixed)
+        try:
+            return ast.literal_eval(fixed)
+        except (ValueError, SyntaxError) as e:
+            raise ProviderError(f"Kuwo: некорректный ответ: {e}") from e
+
+
+class SoundCloudClient:
+    """SoundCloud public API (client_id берём из JS сайта). Полные треки."""
+
+    name = "soundcloud"
+
+    def __init__(self):
+        self.session = requests.Session()
+        self.session.headers.update({
+            "Accept": "application/json",
+            "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 Chrome/124 Safari/537.36",
+            "Referer": "https://soundcloud.com/",
+        })
+        self.client_id: str | None = None
+        self._client_ts = 0.0
+        self._lock = threading.Lock()
+
+    def _extract_client_id(self) -> str:
+        resp = self.session.get("https://soundcloud.com/", timeout=20)
+        resp.raise_for_status()
+        scripts = re.findall(r'https://a-v2\.sndcdn\.com/assets/[^"\']+\.js', resp.text)
+        scripts += [
+            "https://a-v2.sndcdn.com/assets/" + name
+            for name in re.findall(r'/assets/[^"\']+\.js', resp.text)
+        ]
+        for src in list(dict.fromkeys(scripts))[:14]:
+            try:
+                js = self.session.get(src, timeout=20).text
+            except Exception:
+                continue
+            match = re.search(r'client_id\s*[:=]\s*"([A-Za-z0-9]{20,})"', js)
+            if match:
+                return match.group(1)
+        raise ProviderError("SoundCloud: не удалось получить client_id")
+
+    def _ensure_client(self) -> None:
+        with self._lock:
+            if self.client_id and time.time() - self._client_ts < 6 * 3600:
+                return
+            self.client_id = self._extract_client_id()
+            self._client_ts = time.time()
+
+    def _api(self, path: str, params: dict | None = None, absolute: bool = False):
+        last_error: Exception | None = None
+        for attempt in range(2):
+            try:
+                self._ensure_client()
+            except Exception as e:
+                last_error = e
+                break
+            query = dict(params or {})
+            query["client_id"] = self.client_id
+            url = path if absolute else "https://api-v2.soundcloud.com" + path
+            try:
+                resp = self.session.get(url, params=query, timeout=20)
+            except Exception as e:
+                last_error = e
+                break
+            if resp.status_code in (401, 403) and attempt == 0:
+                self.client_id = None
+                continue
+            resp.raise_for_status()
+            try:
+                return resp.json()
+            except ValueError as e:
+                raise ProviderError(f"SoundCloud: некорректный JSON: {e}") from e
+        raise ProviderError(f"SoundCloud: {last_error or 'доступ запрещён'}")
+
+    def search(self, query: str, limit: int = 10) -> list[dict]:
+        payload = self._api("/search/tracks", {
+            "q": query,
+            "limit": max(1, min(limit, 50)),
+            "filter": "streamable",
+            "linked_partitioning": 1,
+        })
+        return [t for t in (self._normalize(r) for r in payload.get("collection") or []) if t and t["playable"]]
+
+    def get_track(self, track_id: str) -> dict | None:
+        if not track_id:
+            return None
+        try:
+            raw = self._api(f"/tracks/{track_id}")
+        except requests.HTTPError as e:
+            if e.response is not None and e.response.status_code == 404:
+                return None
+            raise
+        track = self._normalize(raw)
+        return track if track and track["playable"] else None
+
+    def get_tracks(self, track_ids: list[str]) -> list[dict]:
+        out: list[dict] = []
+        for tid in track_ids:
+            try:
+                track = self.get_track(tid)
+            except Exception as e:
+                log.info("SoundCloud get_track(%s) failed: %s", tid, e)
+                continue
+            if track:
+                out.append(track)
+        return out
+
+    def resolve_stream(self, track: dict) -> str | None:
+        transcoding = track.get("_transcoding")
+        auth = track.get("_track_auth")
+        if not transcoding:
+            try:
+                fresh = self.get_track(str(track.get("id") or ""))
+            except Exception as e:
+                log.info("SoundCloud resolve failed: %s", e)
+                fresh = None
+            if fresh:
+                transcoding = fresh.get("_transcoding")
+                auth = fresh.get("_track_auth")
+                if not transcoding:
+                    return fresh.get("download_url") or fresh.get("stream_url")
+        if not transcoding:
+            return None
+        try:
+            payload = self._api(transcoding, {"track_authorization": auth}, absolute=True)
+        except Exception as e:
+            log.info("SoundCloud transcoding failed: %s", e)
+            return None
+        return payload.get("url") if isinstance(payload, dict) else None
+
+    def _normalize(self, raw: dict) -> dict | None:
+        if not isinstance(raw, dict) or not raw.get("id"):
+            return None
+        user = raw.get("user") or {}
+        title = _clean_text(raw.get("title") or "?")
+        artist = _clean_text(user.get("username") or user.get("full_name") or "SoundCloud")
+        duration_ms = int(raw.get("duration") or raw.get("full_duration") or 0)
+        artwork_url = raw.get("artwork_url") or user.get("avatar_url") or ""
+        if artwork_url:
+            artwork_url = artwork_url.replace("-large", "-t500x500")
+        artwork = {}
+        if artwork_url:
+            artwork = {"150x150": artwork_url, "480x480": artwork_url, "1000x1000": artwork_url}
+
+        transcodings = (raw.get("media") or {}).get("transcodings") or []
+        chosen = None
+        for item in transcodings:
+            fmt = item.get("format") or {}
+            if fmt.get("protocol") == "progressive" and "mpeg" in str(fmt.get("mime_type") or ""):
+                chosen = item
+                break
+        if chosen is None:
+            for item in transcodings:
+                fmt = item.get("format") or {}
+                if fmt.get("protocol") == "hls" and "mpeg" in str(fmt.get("mime_type") or ""):
+                    chosen = item
+                    break
+        if chosen is None and transcodings:
+            chosen = transcodings[0]
+
+        ext = "mp3" if chosen and (chosen.get("format") or {}).get("protocol") == "progressive" else "hls"
+        playable = (
+            bool(chosen)
+            and ext == "mp3"
+            and bool(raw.get("streamable", True))
+            and duration_ms >= 45000
+        )
+        track = _base_track("soundcloud", raw.get("id"))
+        track.update({
+            "title": title,
+            "artist": artist,
+            "album": None,
+            "duration_ms": duration_ms,
+            "artwork": artwork,
+            "stream_url": None,
+            "download_url": None,
+            "permalink": raw.get("permalink_url"),
+            "playable": playable,
+            "ext": ext,
+            "_transcoding": chosen.get("url") if chosen else None,
+            "_track_auth": raw.get("track_authorization"),
+        })
+        return track
+
+
+class JioSaavnClient:
+    """JioSaavn: огромный каталог мейнстрима, полные MP3 320 kbps без ключей."""
+
+    name = "jiosaavn"
+    DES_KEY = b"38346591"
+
+    def __init__(self, base_url: str = JIOSAAVN_BASE_URL):
+        self.base_url = base_url
+        self.session = requests.Session()
+        self.session.headers.update({
+            "Accept": "application/json",
+            "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 Chrome/124 Safari/537.36",
+            "Referer": "https://www.jiosaavn.com/",
+        })
+
+    def _request(self, call: str, params: dict):
+        query = {
+            "__call": call,
+            "_format": "json",
+            "_marker": "0",
+            "api_version": "4",
+            "ctx": "web6dot0",
+        }
+        query.update(params)
+        resp = self.session.get(self.base_url, params=query, timeout=20)
+        resp.raise_for_status()
+        try:
+            payload = resp.json()
+        except ValueError as e:
+            raise ProviderError(f"JioSaavn: некорректный JSON: {e}") from e
+        if isinstance(payload, dict) and payload.get("error"):
+            raise ProviderError(f"JioSaavn: {payload['error']}")
+        return payload
+
+    def _decrypt(self, encrypted: str) -> str | None:
+        if not encrypted:
+            return None
+        try:
+            from Crypto.Cipher import DES
+        except Exception as e:
+            raise ProviderError("JioSaavn: нужен pycryptodome (pip install pycryptodome)") from e
+        try:
+            data = base64.b64decode(encrypted)
+            raw = DES.new(self.DES_KEY, DES.MODE_ECB).decrypt(data)
+        except Exception:
+            return None
+        if raw:
+            pad = raw[-1]
+            if 1 <= pad <= 8:
+                raw = raw[:-pad]
+        url = raw.decode("utf-8", "ignore").strip()
+        if not url.startswith("http"):
+            return None
+        return url.replace("_96.mp4", "_320.mp4")
+
+    def search(self, query: str, limit: int = 10) -> list[dict]:
+        payload = self._request("search.getResults", {
+            "q": query,
+            "p": 1,
+            "n": max(1, min(limit, 50)),
+        })
+        return [t for t in (self._normalize(r) for r in payload.get("results") or []) if t and t["playable"]]
+
+    def get_track(self, track_id: str) -> dict | None:
+        if not track_id:
+            return None
+        payload = self._request("song.getDetails", {"pids": track_id})
+        if not isinstance(payload, dict):
+            return None
+        raw = payload.get(str(track_id)) or next(iter(payload.values()), None)
+        if not isinstance(raw, dict):
+            return None
+        track = self._normalize(raw)
+        return track if track and track["playable"] else None
+
+    def get_tracks(self, track_ids: list[str]) -> list[dict]:
+        out: list[dict] = []
+        for tid in track_ids:
+            try:
+                track = self.get_track(tid)
+            except Exception as e:
+                log.info("JioSaavn get_track(%s) failed: %s", tid, e)
+                continue
+            if track:
+                out.append(track)
+        return out
+
+    def resolve_stream(self, track: dict) -> str | None:
+        try:
+            fresh = self.get_track(str(track.get("id") or ""))
+        except Exception as e:
+            log.info("JioSaavn resolve failed: %s", e)
+            fresh = None
+        if fresh:
+            return fresh.get("download_url") or fresh.get("stream_url")
+        return track.get("download_url") or track.get("stream_url")
+
+    def _normalize(self, raw: dict) -> dict | None:
+        if not isinstance(raw, dict) or not raw.get("id"):
+            return None
+        more = raw.get("more_info") or {}
+        title = _clean_text(raw.get("title") or raw.get("song") or "?")
+
+        names: list[str] = []
+        artist_map = more.get("artistMap") or {}
+        for key in ("primary_artists",):
+            for item in artist_map.get(key) or []:
+                name = item.get("name") if isinstance(item, dict) else None
+                if name:
+                    names.append(_clean_text(name))
+        if not names:
+            for key in ("primary_artists", "singers"):
+                value = more.get(key) or raw.get(key)
+                if value:
+                    names.extend(_clean_text(part) for part in str(value).split(","))
+        artist = ", ".join(dict.fromkeys(n for n in names if n)) or "—"
+
+        album = _clean_text(more.get("album") or raw.get("subtitle") or "") or None
+        year = str(raw.get("year") or more.get("year") or "")
+        duration_value = more.get("duration") or raw.get("duration") or 0
+        try:
+            duration_ms = int(float(duration_value) * 1000)
+        except (TypeError, ValueError):
+            duration_ms = 0
+
+        image = raw.get("image") or more.get("image") or ""
+        artwork = {}
+        if image:
+            image = image.replace("150x150", "500x500").replace("50x50", "500x500")
+            artwork = {"150x150": image, "480x480": image, "1000x1000": image}
+
+        encrypted = (
+            more.get("encrypted_media_url")
+            or more.get("encrypted_drm_media_url")
+            or raw.get("encrypted_media_url")
+            or raw.get("encrypted_drm_media_url")
+            or ""
+        )
+        stream = self._decrypt(encrypted)
+        playable = bool(stream) and duration_ms >= 45000
+        track = _base_track("jiosaavn", raw.get("id"))
+        track.update({
+            "title": title,
+            "artist": artist,
+            "album": album,
+            "year": year[:4] if year[:4].isdigit() else None,
+            "duration_ms": duration_ms,
+            "artwork": artwork,
+            "stream_url": stream,
+            "download_url": stream,
+            "permalink": raw.get("perma_url"),
+            "playable": playable,
+            "preview": False,
+            "ext": "mp4",
+        })
+        return track
+
+
+class KuwoClient:
+    """Kuwo: мейнстрим-каталог, прямые MP3-ссылки без ключей."""
+
+    name = "kuwo"
+
+    def __init__(self, search_url: str = KUWO_SEARCH_URL, stream_url: str = KUWO_STREAM_URL):
+        self.search_url = search_url
+        self.stream_url = stream_url
+        self.session = requests.Session()
+        self.session.headers.update({
+            "Accept": "application/json,text/plain,*/*",
+            "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 Chrome/124 Safari/537.36",
+            "Referer": "https://www.kuwo.cn/",
+        })
+
+    def search(self, query: str, limit: int = 10) -> list[dict]:
+        params = {
+            "all": query,
+            "ft": "music",
+            "itemset": "web_2013",
+            "client": "kt",
+            "pn": 0,
+            "rn": max(1, min(limit * 2, 50)),
+            "rformat": "json",
+            "encoding": "utf8",
+        }
+        resp = self.session.get(self.search_url, params=params, timeout=20)
+        resp.raise_for_status()
+        payload = _parse_kuwo_json(resp.text)
+        out: list[dict] = []
+        for raw in payload.get("abslist") or []:
+            track = self._normalize(raw)
+            if track and track["playable"]:
+                out.append(track)
+            if len(out) >= limit:
+                break
+        return out
+
+    def get_track(self, track_id: str, hint: dict | None = None) -> dict | None:
+        rid = str(track_id or "").replace("MUSIC_", "")
+        if not rid:
+            return None
+        if hint:
+            title = hint.get("title") or ""
+            artist = hint.get("artist") or ""
+            query = f"{artist} {title}".strip()
+            if query:
+                try:
+                    for track in self.search(query, 10):
+                        if track["id"] == rid:
+                            return track
+                except Exception as e:
+                    log.info("Kuwo hint search failed: %s", e)
+        url = self._stream_url(rid)
+        if not url:
+            return None
+        track = _base_track("kuwo", rid)
+        track.update({
+            "title": (hint or {}).get("title") or "?",
+            "artist": (hint or {}).get("artist") or "—",
+            "duration_ms": int((hint or {}).get("duration_ms") or 0),
+            "stream_url": url,
+            "download_url": url,
+            "playable": True,
+            "ext": "mp3",
+        })
+        return track
+
+    def get_track_for_row(self, track_id: str, row: dict) -> dict | None:
+        return self.get_track(track_id, hint=row)
+
+    def get_tracks(self, track_ids: list[str]) -> list[dict]:
+        out: list[dict] = []
+        for tid in track_ids:
+            try:
+                track = self.get_track(tid)
+            except Exception as e:
+                log.info("Kuwo get_track(%s) failed: %s", tid, e)
+                continue
+            if track:
+                out.append(track)
+        return out
+
+    def resolve_stream(self, track: dict) -> str | None:
+        rid = str(track.get("id") or "").replace("MUSIC_", "")
+        if not rid:
+            return track.get("download_url") or track.get("stream_url")
+        return self._stream_url(rid) or track.get("download_url") or track.get("stream_url")
+
+    def _stream_url(self, rid: str) -> str | None:
+        try:
+            resp = self.session.get(self.stream_url, params={
+                "type": "convert_url3",
+                "rid": f"MUSIC_{rid}",
+                "format": "mp3",
+                "response": "url",
+            }, timeout=20)
+            resp.raise_for_status()
+            text = (resp.text or "").strip()
+            if text.startswith("http"):
+                return text
+            payload = _parse_kuwo_json(text)
+            url = payload.get("url")
+            return url if isinstance(url, str) and url.startswith("http") else None
+        except Exception as e:
+            log.info("Kuwo stream resolve failed (%s): %s", rid, e)
+            return None
+
+    def _normalize(self, raw: dict) -> dict | None:
+        if not isinstance(raw, dict):
+            return None
+        rid = str(raw.get("MUSICRID") or "").replace("MUSIC_", "")
+        if not rid:
+            return None
+        title = _clean_text(raw.get("SONGNAME") or "?")
+        if re.search(r"[\u4e00-\u9fff]", title):
+            title = re.split(r"[-|]", title)[0].strip() or title
+        artist = _clean_text(raw.get("ARTIST") or "—")
+        if " - " in title:
+            left, _, right = title.partition(" - ")
+            left, right = left.strip(), right.strip()
+            if left and right and len(left) <= 40:
+                artist, title = left, right
+        album = _clean_text(raw.get("ALBUM") or "") or None
+        try:
+            duration_ms = int(float(raw.get("DURATION") or 0) * 1000)
+        except (TypeError, ValueError):
+            duration_ms = 0
+
+        picture = str(raw.get("web_albumpic_short") or "")
+        artwork = {}
+        if picture:
+            if picture.startswith("http"):
+                path = picture
+                artwork = {"150x150": path, "480x480": path, "1000x1000": path}
+            else:
+                path = re.sub(r"^\d+/", "", picture)
+                for size, px in (("150x150", 150), ("480x480", 500), ("1000x1000", 1000)):
+                    artwork[size] = f"https://img1.kuwo.cn/star/albumcover/{px}/{path}"
+
+        playable = (
+            duration_ms >= 45000
+            and "片段" not in title
+            and "铃声" not in title
+            and "试听" not in title
+        )
+        track = _base_track("kuwo", rid)
+        track.update({
+            "title": title,
+            "artist": artist,
+            "album": album,
+            "duration_ms": duration_ms,
+            "artwork": artwork,
+            "stream_url": None,
+            "download_url": None,
+            "permalink": None,
+            "playable": playable,
+            "preview": False,
+            "ext": "mp3",
+        })
+        return track
+
+
+class OpenverseClient:
+    """Openverse: бесплатный агрегатор CC-аудио (Jamendo, FMA, ccMixter и др.)."""
+
+    name = "openverse"
+
+    def __init__(self, base_url: str = OPENVERSE_BASE_URL):
+        self.base_url = base_url.rstrip("/")
+        self.session = requests.Session()
+        self.session.headers.update({
+            "Accept": "application/json",
+            "User-Agent": "ymusic_bot/2.0",
+        })
+
+    def _json(self, path: str, params: dict | None = None):
+        resp = self.session.get(self.base_url + path, params=params, timeout=20)
+        resp.raise_for_status()
+        try:
+            return resp.json()
+        except ValueError as e:
+            raise ProviderError(f"Openverse: некорректный JSON: {e}") from e
+
+    def search(self, query: str, limit: int = 10) -> list[dict]:
+        payload = self._json("/audio/", {
+            "q": query,
+            "page_size": max(1, min(limit, 20)),
+        })
+        return [t for t in (self._normalize(r) for r in payload.get("results") or []) if t and t["playable"]]
+
+    def get_track(self, track_id: str) -> dict | None:
+        if not track_id:
+            return None
+        try:
+            raw = self._json(f"/audio/{track_id}/")
+        except requests.HTTPError as e:
+            if e.response is not None and e.response.status_code == 404:
+                return None
+            raise
+        track = self._normalize(raw)
+        return track if track and track["playable"] else None
+
+    def get_tracks(self, track_ids: list[str]) -> list[dict]:
+        out: list[dict] = []
+        for tid in track_ids:
+            try:
+                track = self.get_track(tid)
+            except Exception as e:
+                log.info("Openverse get_track(%s) failed: %s", tid, e)
+                continue
+            if track:
+                out.append(track)
+        return out
+
+    def resolve_stream(self, track: dict) -> str | None:
+        return track.get("download_url") or track.get("stream_url")
+
+    def _normalize(self, raw: dict) -> dict | None:
+        if not isinstance(raw, dict) or not raw.get("id"):
+            return None
+        url = raw.get("url")
+        if not url:
+            return None
+        filetype = str(raw.get("filetype") or "").lower()
+        if "mp3" in filetype:
+            ext = "mp3"
+        elif "ogg" in filetype:
+            ext = "ogg"
+        elif "wav" in filetype:
+            ext = "wav"
+        elif "flac" in filetype:
+            ext = "flac"
+        else:
+            ext = "mp3"
+        duration_ms = int(raw.get("duration") or 0)
+        thumbnail = raw.get("thumbnail") or ""
+        artwork = {}
+        if thumbnail:
+            artwork = {"150x150": thumbnail, "480x480": thumbnail, "1000x1000": thumbnail}
+        title = _clean_text(raw.get("title") or "?")
+        artist = _clean_text(raw.get("creator") or "Openverse")
+        track = _base_track("openverse", raw.get("id"))
+        track.update({
+            "title": title,
+            "artist": artist,
+            "album": None,
+            "genre": ", ".join(raw.get("genres") or []) or None,
+            "duration_ms": duration_ms,
+            "artwork": artwork,
+            "stream_url": url,
+            "download_url": url,
+            "permalink": raw.get("foreign_landing_url"),
+            "playable": duration_ms == 0 or duration_ms >= 30000,
+            "preview": False,
+            "ext": ext,
+        })
+        return track
+
+
+class CCMixterClient:
+    """ccMixter: свободная музыка, прямые MP3 без ключей."""
+
+    name = "ccmixter"
+
+    def __init__(self, base_url: str = CCMIXTER_BASE_URL):
+        self.base_url = base_url
+        self.session = requests.Session()
+        self.session.headers.update({
+            "Accept": "application/json",
+            "User-Agent": "ymusic_bot/2.0",
+        })
+
+    def _json(self, params: dict):
+        query = {"f": "json"}
+        query.update(params)
+        resp = self.session.get(self.base_url, params=query, timeout=20)
+        resp.raise_for_status()
+        try:
+            return resp.json()
+        except ValueError as e:
+            raise ProviderError(f"ccMixter: некорректный JSON: {e}") from e
+
+    def search(self, query: str, limit: int = 10) -> list[dict]:
+        payload = self._json({"search": query, "limit": max(1, min(limit, 20))})
+        return [t for t in (self._normalize(r) for r in payload or []) if t and t["playable"]]
+
+    def get_track(self, track_id: str) -> dict | None:
+        if not track_id:
+            return None
+        payload = self._json({"ids": track_id})
+        raw = payload[0] if isinstance(payload, list) and payload else None
+        if not isinstance(raw, dict):
+            return None
+        track = self._normalize(raw)
+        return track if track and track["playable"] else None
+
+    def get_tracks(self, track_ids: list[str]) -> list[dict]:
+        out: list[dict] = []
+        for tid in track_ids:
+            try:
+                track = self.get_track(tid)
+            except Exception as e:
+                log.info("ccMixter get_track(%s) failed: %s", tid, e)
+                continue
+            if track:
+                out.append(track)
+        return out
+
+    def resolve_stream(self, track: dict) -> str | None:
+        return track.get("download_url") or track.get("stream_url")
+
+    def _normalize(self, raw: dict) -> dict | None:
+        if not isinstance(raw, dict) or not raw.get("upload_id"):
+            return None
+        files = raw.get("files") or []
+        audio = None
+        for item in files:
+            name = str(item.get("file_name") or "").lower()
+            fmt = str((item.get("file_format_info") or {}).get("format-name") or "").lower()
+            if name.endswith(".mp3") or "mp3" in fmt:
+                audio = item
+                break
+        if audio is None and files:
+            audio = files[0]
+        url = audio.get("download_url") if isinstance(audio, dict) else None
+        if not url:
+            return None
+        duration_ms = _parse_duration_ms((audio.get("file_format_info") or {}).get("ps"))
+        title = _clean_text(raw.get("upload_name") or "?")
+        artist = _clean_text(raw.get("user_real_name") or raw.get("user_name") or "ccMixter")
+        track = _base_track("ccmixter", raw.get("upload_id"))
+        track.update({
+            "title": title,
+            "artist": artist,
+            "album": None,
+            "duration_ms": duration_ms,
+            "artwork": {},
+            "stream_url": url,
+            "download_url": url,
+            "permalink": raw.get("file_page_url"),
+            "playable": duration_ms == 0 or duration_ms >= 30000,
+            "preview": False,
+            "ext": "mp3",
+        })
+        return track
+
+
+class InternetArchiveClient:
+    """Internet Archive: публичные аудиозаписи, прямые MP3 + обложка item."""
+
+    name = "archive"
+
+    def __init__(self, base_url: str = INTERNET_ARCHIVE_BASE_URL):
+        self.base_url = base_url.rstrip("/")
+        self.session = requests.Session()
+        self.session.headers.update({
+            "Accept": "application/json",
+            "User-Agent": "ymusic_bot/2.0",
+        })
+
+    def _json(self, path: str, params=None):
+        resp = self.session.get(self.base_url + path, params=params, timeout=20)
+        resp.raise_for_status()
+        try:
+            return resp.json()
+        except ValueError as e:
+            raise ProviderError(f"Internet Archive: некорректный JSON: {e}") from e
+
+    def search(self, query: str, limit: int = 10) -> list[dict]:
+        params = [
+            ("q", f"title:({query}) AND mediatype:audio"),
+            ("fl[]", "identifier"),
+            ("fl[]", "title"),
+            ("fl[]", "creator"),
+            ("rows", str(max(1, min(limit * 2, 30)))),
+            ("page", "1"),
+            ("output", "json"),
+        ]
+        payload = self._json("/advancedsearch.php", params)
+        out: list[dict] = []
+        for doc in (payload.get("response") or {}).get("docs") or []:
+            try:
+                track = self._track_from_item(doc)
+            except Exception as e:
+                log.info("Internet Archive item failed: %s", e)
+                continue
+            if track:
+                out.append(track)
+            if len(out) >= limit:
+                break
+        return out
+
+    def get_track(self, track_id: str) -> dict | None:
+        identifier, _, filename = str(track_id or "").partition("|")
+        if not identifier:
+            return None
+        track = self._track_from_item({"identifier": identifier}, filename_hint=filename)
+        return track
+
+    def get_tracks(self, track_ids: list[str]) -> list[dict]:
+        out: list[dict] = []
+        for tid in track_ids:
+            try:
+                track = self.get_track(tid)
+            except Exception as e:
+                log.info("Internet Archive get_track(%s) failed: %s", tid, e)
+                continue
+            if track:
+                out.append(track)
+        return out
+
+    def resolve_stream(self, track: dict) -> str | None:
+        return track.get("download_url") or track.get("stream_url")
+
+    def _track_from_item(self, doc: dict, filename_hint: str = "") -> dict | None:
+        identifier = str(doc.get("identifier") or "")
+        if not identifier:
+            return None
+        meta = self._json(f"/metadata/{quote(identifier, safe='')}")
+        metadata = meta.get("metadata") or {}
+        if str(metadata.get("access-restricted-item") or "").lower() == "true":
+            return None
+        files = meta.get("files") or []
+        mp3 = None
+        for item in files:
+            name = str(item.get("name") or "")
+            fmt = str(item.get("format") or "").lower()
+            if filename_hint and name == filename_hint:
+                mp3 = item
+                break
+            if name.lower().endswith(".mp3") or "mp3" in fmt:
+                mp3 = item
+                if not filename_hint:
+                    break
+        if not isinstance(mp3, dict):
+            return None
+        filename = str(mp3.get("name") or "")
+        if not filename:
+            return None
+        url = (
+            f"https://archive.org/download/{quote(identifier, safe='')}/"
+            f"{quote(filename, safe='')}"
+        )
+        title = _clean_text(mp3.get("title") or metadata.get("title") or doc.get("title") or "?")
+        artist = _clean_text(mp3.get("artist") or metadata.get("creator") or doc.get("creator") or "Internet Archive")
+        album = _clean_text(mp3.get("album") or metadata.get("title") or "") or None
+        duration_ms = _parse_duration_ms(mp3.get("length"))
+        art = f"https://archive.org/services/img/{quote(identifier, safe='')}"
+        artwork = {"150x150": art, "480x480": art, "1000x1000": art}
+        track = _base_track("archive", f"{identifier}|{filename}")
+        track.update({
+            "title": title,
+            "artist": artist,
+            "album": album,
+            "duration_ms": duration_ms,
+            "artwork": artwork,
+            "stream_url": url,
+            "download_url": url,
+            "permalink": f"https://archive.org/details/{identifier}",
+            "playable": True,
+            "preview": False,
+            "ext": "mp3",
+        })
+        return track
+
+
+class MusicBrainzClient:
+    """MusicBrainz: канонические метаданные (ISRC, год, релиз, обложка)."""
+
+    name = "musicbrainz"
+
+    def __init__(self, base_url: str = MUSICBRAINZ_BASE_URL,
+                 user_agent: str = MUSICBRAINZ_USER_AGENT):
+        self.base_url = base_url.rstrip("/")
+        self.session = requests.Session()
+        self.session.headers.update({
+            "Accept": "application/json",
+            "User-Agent": user_agent,
+        })
+        self._lock = threading.Lock()
+        self._last = 0.0
+
+    def _json(self, path: str, params=None) -> dict:
+        with self._lock:
+            wait = 1.05 - (time.time() - self._last)
+            if wait > 0:
+                time.sleep(wait)
+            self._last = time.time()
+        resp = self.session.get(self.base_url + path, params=params, timeout=15)
+        resp.raise_for_status()
+        return resp.json()
+
+    def search(self, query: str, limit: int = 10) -> list[dict]:
+        payload = self._json("/recording", {
+            "query": query,
+            "fmt": "json",
+            "limit": max(1, min(limit, 25)),
+        })
+        out: list[dict] = []
+        for rec in payload.get("recordings") or []:
+            try:
+                track = self._normalize(rec)
+            except Exception:
+                continue
+            if track:
+                out.append(track)
+        return out
+
+    def _normalize(self, rec: dict) -> dict | None:
+        rid = str(rec.get("id") or "")
+        if not rid:
+            return None
+        names: list[str] = []
+        for credit in rec.get("artist-credit") or []:
+            if not isinstance(credit, dict):
+                continue
+            artist = credit.get("artist") or {}
+            name = artist.get("name") or credit.get("name")
+            if name:
+                names.append(name)
+        releases = rec.get("releases") or []
+        release = releases[0] if releases else {}
+        date = str(release.get("date") or "")
+        year = date[:4] if date[:4].isdigit() else None
+        isrcs = rec.get("isrcs") or []
+        track = _base_track("musicbrainz", rid)
+        artwork = {}
+        release_id = release.get("id")
+        if release_id:
+            art = f"https://coverartarchive.org/release/{release_id}/front-500"
+            artwork = {"150x150": art, "480x480": art, "1000x1000": art}
+        track.update({
+            "title": _clean_text(rec.get("title") or "?"),
+            "artist": ", ".join(dict.fromkeys(names)) or "—",
+            "album": _clean_text(release.get("title") or "") or None,
+            "year": year,
+            "isrc": (str(isrcs[0]).upper() if isrcs else None),
+            "artwork": artwork,
+            "playable": False,
+            "permalink": f"https://musicbrainz.org/recording/{rid}",
+        })
+        return track
+
+
+class LastFmClient:
+    """Last.fm: популярность и похожие треки (нужен API-ключ)."""
+
+    name = "lastfm"
+
+    def __init__(self, api_key: str = LASTFM_API_KEY, base_url: str = LASTFM_BASE_URL):
+        self.api_key = api_key
+        self.base_url = base_url.rstrip("/")
+        self.session = requests.Session()
+        self.session.headers.update({
+            "Accept": "application/json",
+            "User-Agent": "MP3ier/1.0",
+        })
+
+    def search(self, query: str, limit: int = 10) -> list[dict]:
+        if not self.api_key:
+            return []
+        resp = self.session.get(self.base_url, params={
+            "method": "track.search",
+            "track": query,
+            "api_key": self.api_key,
+            "format": "json",
+            "limit": max(1, min(limit, 30)),
+        }, timeout=15)
+        resp.raise_for_status()
+        payload = resp.json()
+        items = ((payload.get("results") or {}).get("trackmatches") or {}).get("track") or []
+        if isinstance(items, dict):
+            items = [items]
+        out: list[dict] = []
+        for it in items:
+            name = _clean_text(it.get("name") or "")
+            artist = _clean_text(it.get("artist") or "")
+            if not name:
+                continue
+            mbid = str(it.get("mbid") or "")
+            track = _base_track("lastfm", mbid or f"{artist}|{name}")
+            image = ""
+            images = it.get("image") or []
+            if isinstance(images, list) and images:
+                image = (images[-1] or {}).get("#text") or ""
+            artwork = {}
+            if image:
+                artwork = {"150x150": image, "480x480": image, "1000x1000": image}
+            track.update({
+                "title": name,
+                "artist": artist or "—",
+                "artwork": artwork,
+                "popularity": int(it.get("listeners") or 0),
+                "playable": False,
+            })
+            out.append(track)
+        return out
+
+
+class DiscogsClient:
+    """Discogs: релизы, жанры, годы, обложки (нужен токен)."""
+
+    name = "discogs"
+
+    def __init__(self, token: str = DISCOGS_TOKEN, base_url: str = DISCOGS_BASE_URL):
+        self.token = token
+        self.base_url = base_url.rstrip("/")
+        self.session = requests.Session()
+        self.session.headers.update({
+            "Accept": "application/json",
+            "User-Agent": "MP3ier/1.0",
+        })
+        if token:
+            self.session.headers["Authorization"] = f"Discogs token={token}"
+
+    def search(self, query: str, limit: int = 10) -> list[dict]:
+        if not self.token:
+            return []
+        resp = self.session.get(self.base_url + "/database/search", params={
+            "q": query,
+            "type": "release",
+            "per_page": max(1, min(limit, 25)),
+        }, timeout=15)
+        resp.raise_for_status()
+        payload = resp.json()
+        out: list[dict] = []
+        for it in payload.get("results") or []:
+            title = _clean_text(it.get("title") or "")
+            if not title:
+                continue
+            artist, sep, name = title.partition(" - ")
+            if not sep:
+                artist, name = "", title
+            rid = str(it.get("id") or it.get("master_id") or "")
+            if not rid:
+                continue
+            year = str(it.get("year") or "")
+            genres = it.get("genre") or []
+            cover = it.get("cover_image") or it.get("thumb") or ""
+            artwork = {}
+            if cover:
+                artwork = {"150x150": cover, "480x480": cover, "1000x1000": cover}
+            track = _base_track("discogs", rid)
+            track.update({
+                "title": name or title,
+                "artist": artist or "—",
+                "album": name or None,
+                "year": year if year.isdigit() else None,
+                "genre": (genres[0] if genres else None),
+                "artwork": artwork,
+                "playable": False,
+                "permalink": it.get("uri") or None,
+            })
+            out.append(track)
+        return out
+
+
+class YandexMusicClient:
+    """Yandex Music через пул RU-прокси: поиск, волна и полные MP3."""
+
+    name = "yandex"
+
+    def __init__(self, token: str, proxies: list[str] | None = None,
+                 base_url: str = "https://api.music.yandex.net"):
+        self.token = token
+        self.base_url = base_url.rstrip("/")
+        self.proxies = list(proxies or [])
+        self._lock = threading.Lock()
+        self._state = {
+            proxy: {"latency": 0.0, "fail_until": 0.0, "fails": 0}
+            for proxy in self.proxies
+        }
+        self._sessions: dict[str, requests.Session] = {}
+        self._library_clients: dict[str | None, object] = {}
+        self.headers = {
+            "Accept": "application/json",
+            "User-Agent": "Mozilla/5.0 (Linux; Android 13) AppleWebKit/537.36 Chrome/124 Mobile Safari/537.36",
+            "X-Yandex-Music-Client": YANDEX_MUSIC_CLIENT,
+            "Authorization": f"OAuth {token}",
+        }
+
+    def _library_client(self, proxy: str | None):
+        """Синхронный клиент yandex_music, привязанный к одному прокси."""
+        with self._lock:
+            client = self._library_clients.get(proxy)
+        if client is not None:
+            return client
+        from yandex_music import Client
+        from yandex_music.utils.request import Request
+        request = Request(proxy_url=proxy, timeout=YANDEX_API_TIMEOUT) if proxy else Request(timeout=YANDEX_API_TIMEOUT)
+        client = Client(self.token, request=request).init()
+        with self._lock:
+            self._library_clients[proxy] = client
+        return client
+
+    def _library_call(self, func):
+        """Вызов библиотеки с фейловером по пулу прокси."""
+        last_error: Exception | None = None
+        for proxy in self._ordered_proxies() or [None]:
+            started = time.monotonic()
+            try:
+                result = func(self._library_client(proxy))
+                self._mark_ok(proxy, time.monotonic() - started)
+                return result
+            except Exception as exc:
+                last_error = exc
+                with self._lock:
+                    self._library_clients.pop(proxy, None)
+                self._mark_failed(proxy)
+        raise ProviderError(f"Yandex Music library: все прокси недоступны ({last_error})")
+
+    def _session(self, proxy: str | None) -> requests.Session:
+        key = proxy or ""
+        with self._lock:
+            session = self._sessions.get(key)
+            if session is None:
+                session = requests.Session()
+                session.trust_env = False
+                session.headers.update(self.headers)
+                if proxy:
+                    session.proxies.update({"http": proxy, "https": proxy})
+                self._sessions[key] = session
+            return session
+
+    def _ordered_proxies(self) -> list[str]:
+        now = time.time()
+        with self._lock:
+            ready = [
+                proxy for proxy in self.proxies
+                if self._state[proxy]["fail_until"] <= now
+            ]
+            ready.sort(key=lambda proxy: (
+                self._state[proxy]["latency"] or 99.0,
+                self._state[proxy]["fails"],
+            ))
+            if ready:
+                return ready
+            return sorted(
+                self.proxies,
+                key=lambda proxy: (
+                    self._state[proxy]["fail_until"],
+                    self._state[proxy]["latency"] or 99.0,
+                ),
+            )
+
+    def _mark_failed(self, proxy: str | None, cooldown: int | None = None) -> None:
+        if not proxy:
+            return
+        with self._lock:
+            state = self._state[proxy]
+            state["fails"] += 1
+            state["fail_until"] = time.time() + (cooldown or YANDEX_PROXY_COOLDOWN)
+
+    def download_proxy(self) -> str | None:
+        proxies = self._ordered_proxies()
+        return proxies[0] if proxies else None
+
+    def _mark_ok(self, proxy: str | None, elapsed: float) -> None:
+        if not proxy:
+            return
+        with self._lock:
+            state = self._state[proxy]
+            state["latency"] = elapsed if not state["latency"] else state["latency"] * 0.7 + elapsed * 0.3
+            state["fails"] = 0
+            state["fail_until"] = 0.0
+
+    def _get(self, url: str, params: dict | None = None, timeout: float | None = None):
+        proxies = self._ordered_proxies() or [None]
+        last_error: Exception | None = None
+        for proxy in proxies:
+            started = time.monotonic()
+            try:
+                response = self._session(proxy).get(
+                    url,
+                    params=params,
+                    timeout=(4, timeout or YANDEX_API_TIMEOUT),
+                    allow_redirects=True,
+                )
+                if response.status_code == 451:
+                    self._mark_failed(proxy, 300)
+                    last_error = ProviderError("Yandex Music: регион недоступен")
+                    continue
+                response.raise_for_status()
+                self._mark_ok(proxy, time.monotonic() - started)
+                return response
+            except Exception as e:
+                last_error = e
+                self._mark_failed(proxy)
+        raise ProviderError(f"Yandex Music: все прокси недоступны ({last_error})")
+
+    def _request(self, path: str, params: dict | None = None):
+        response = self._get(self.base_url + path, params=params)
+        try:
+            return response.json()
+        except ValueError as e:
+            raise ProviderError(f"Yandex Music: некорректный JSON: {e}") from e
+
+    def search(self, query: str, limit: int = 10) -> list[dict]:
+        """Поиск через yandex_music: библиотека сама ходит в /search и отдаёт Track."""
+        def run(client):
+            result = client.search(query, type_="track")
+            tracks = result.tracks.results if result and result.tracks else []
+            return list(tracks or [])
+
+        try:
+            raw_tracks = self._library_call(run)
+        except Exception as exc:
+            log.warning("Yandex library search failed, fallback to REST: %s", exc)
+            payload = self._request("/search", {
+                "text": query,
+                "type": "track",
+                "page": 0,
+                "page-size": max(1, min(limit, 50)),
+            })
+            raw_tracks = (((payload.get("result") or {}).get("tracks") or {}).get("results") or [])
+
+        out: list[dict] = []
+        seen: set[str] = set()
+        for raw in raw_tracks:
+            track = self._normalize_library_track(raw) if not isinstance(raw, dict) else self._normalize(raw)
+            if not track or not track["playable"]:
+                continue
+            key = str(track.get("id") or "")
+            if key in seen:
+                continue
+            seen.add(key)
+            out.append(track)
+            if len(out) >= max(limit, 20):
+                break
+        return out
+
+    def _normalize_library_track(self, raw) -> dict | None:
+        """Track из yandex_music -> единый dict бота."""
+        try:
+            track_id = getattr(raw, "id", None)
+            if not track_id:
+                return None
+            artists = [
+                _clean_text(getattr(artist, "name", "") or "")
+                for artist in (getattr(raw, "artists", None) or [])
+            ]
+            albums = getattr(raw, "albums", None) or []
+            album = albums[0] if albums else None
+            cover = getattr(album, "cover_uri", None) if album else None
+            if not cover:
+                cover = getattr(raw, "cover_uri", None)
+            if cover and not str(cover).startswith("http"):
+                cover = "https://" + str(cover).replace("%%", "600x600")
+            artwork = {}
+            if cover:
+                artwork = {"150x150": cover, "480x480": cover, "1000x1000": cover}
+            duration_ms = int(getattr(raw, "duration_ms", 0) or 0)
+            album_id = getattr(album, "id", "") if album else ""
+            album_title = _clean_text(getattr(album, "title", "") or "") if album else ""
+            genre = getattr(album, "genre", None) if album else None
+            track = _base_track("yandex", track_id)
+            track.update({
+                "title": _clean_text(getattr(raw, "title", "") or "?"),
+                "artist": ", ".join(dict.fromkeys(a for a in artists if a)) or "—",
+                "album": album_title or None,
+                "album_id": str(album_id or ""),
+                "year": getattr(album, "year", None) if album else None,
+                "genre": str(genre or "").strip().lower() or None,
+                "version": _clean_text(getattr(raw, "version", "") or "") or None,
+                "duration_ms": duration_ms,
+                "artwork": artwork,
+                "stream_url": None,
+                "download_url": None,
+                "permalink": f"https://music.yandex.ru/track/{track_id}",
+                "playable": bool(getattr(raw, "available", True)) and duration_ms >= 45000,
+                "preview": False,
+                "ext": "mp3",
+            })
+            return track
+        except Exception as exc:
+            log.info("Yandex library normalize failed: %s", exc)
+            return None
+
+    def _rotor(self, station: str, limit: int = 10) -> list[dict]:
+        payload = self._request(
+            f"/rotor/station/{station}/tracks",
+            {"settings2": "true"},
+        )
+        sequence = (payload.get("result") or {}).get("sequence") or []
+        out: list[dict] = []
+        seen: set[str] = set()
+        for item in sequence:
+            raw = item.get("track") if isinstance(item, dict) else None
+            if not isinstance(raw, dict) or not raw.get("id"):
+                continue
+            track_id = str(raw.get("id"))
+            if track_id in seen:
+                continue
+            seen.add(track_id)
+            track = self._normalize(raw)
+            if track and track["playable"]:
+                out.append(track)
+            if len(out) >= limit:
+                break
+        return out
+
+    def wave(self, limit: int = 10) -> list[dict]:
+        return self._rotor("user:onyourwave", limit)
+
+    def wave_genre(self, genre: str, limit: int = 10) -> list[dict]:
+        genre = re.sub(r"[^a-z0-9_-]+", "", str(genre or "").lower())
+        if not genre:
+            return []
+        return self._rotor(f"genre:{genre}", limit)
+
+    def suggest(self, query: str, limit: int = 8) -> list[str]:
+        payload = self._request("/search", {
+            "text": query,
+            "type": "all",
+            "page": 0,
+            "page-size": max(3, min(limit, 12)),
+        })
+        result = payload.get("result") or {}
+        items: list[str] = []
+
+        def add(value) -> None:
+            text = _clean_text(value)
+            if text and text.lower() not in {x.lower() for x in items}:
+                items.append(text)
+
+        best = result.get("best") or {}
+        best_item = best.get("result") if isinstance(best, dict) else None
+        if isinstance(best_item, dict):
+            add(best_item.get("title"))
+            for artist in best_item.get("artists") or []:
+                add(artist.get("name"))
+
+        for section in ("artists", "tracks", "albums"):
+            for raw in ((result.get(section) or {}).get("results") or []):
+                if not isinstance(raw, dict):
+                    continue
+                add(raw.get("name") if section == "artists" else raw.get("title"))
+                for artist in raw.get("artists") or []:
+                    add(artist.get("name"))
+                if len(items) >= limit:
+                    return items[:limit]
+        return items[:limit]
+
+    def get_track(self, track_id: str) -> dict | None:
+        if not track_id:
+            return None
+        payload = self._request(f"/tracks/{track_id}")
+        raw = payload.get("result")
+        if isinstance(raw, list):
+            raw = raw[0] if raw else None
+        if not isinstance(raw, dict):
+            return None
+        track = self._normalize(raw)
+        return track if track and track["playable"] else None
+
+    def get_tracks(self, track_ids: list[str]) -> list[dict]:
+        out: list[dict] = []
+        for tid in track_ids:
+            try:
+                track = self.get_track(tid)
+            except Exception as e:
+                log.info("Yandex Music get_track(%s) failed: %s", tid, e)
+                continue
+            if track:
+                out.append(track)
+        return out
+
+    def resolve_stream(self, track: dict) -> str | None:
+        track_id = str(track.get("id") or "")
+        if not track_id:
+            return None
+        try:
+            def run(client):
+                items = client.tracks([track_id]) or []
+                if not items:
+                    return None
+                infos = items[0].get_download_info(get_direct_links=True) or []
+                mp3 = [
+                    info for info in infos
+                    if getattr(info, "codec", "") == "mp3"
+                    and not getattr(info, "preview", False)
+                    and getattr(info, "direct_link", None)
+                ]
+                if not mp3:
+                    return None
+                best = max(mp3, key=lambda info: int(getattr(info, "bitrate_in_kbps", 0) or 0))
+                return str(best.direct_link)
+            direct = self._library_call(run)
+            if direct:
+                return direct
+        except Exception as exc:
+            log.info("Yandex library resolve failed, fallback to REST: %s", exc)
+        try:
+            payload = self._request(f"/tracks/{track_id}/download-info")
+        except Exception as e:
+            log.info("Yandex Music download-info failed: %s", e)
+            return None
+        items = payload.get("result") or []
+        mp3 = [x for x in items if x.get("codec") == "mp3"]
+        full = [x for x in mp3 if not x.get("preview")]
+        chosen = full or mp3
+        if not chosen:
+            return None
+        best = max(chosen, key=lambda x: int(x.get("bitrateInKbps") or 0))
+        info_url = best.get("downloadInfoUrl")
+        if not info_url:
+            return None
+        try:
+            response = self._get(info_url, timeout=YANDEX_API_TIMEOUT)
+            root = ET.fromstring(response.text)
+            host = root.findtext("host")
+            path = root.findtext("path")
+            ts = root.findtext("ts")
+            signature = root.findtext("s")
+            if not host or not path or not signature:
+                return None
+            sign = hashlib.md5(
+                ("XGRlBW9FXlekgbPrRHuSiA" + path[1:] + signature).encode()
+            ).hexdigest()
+            return f"https://{host}/get-mp3/{sign}/{ts}{path}"
+        except Exception as e:
+            log.info("Yandex Music stream resolve failed: %s", e)
+            return None
+
+    def open_audio(self, url: str, range_header: str | None = None):
+        """Открывает поток MP3 через RU-прокси, поддерживая Range."""
+        proxy = self.download_proxy()
+        headers = {"Accept": "*/*", "User-Agent": self.headers["User-Agent"]}
+        if range_header:
+            headers["Range"] = range_header
+        response = self._session(proxy).get(
+            url, headers=headers, stream=True,
+            timeout=(5, 60), allow_redirects=True,
+        )
+        if response.status_code >= 400:
+            response.close()
+            raise ProviderError(f"Yandex Music: audio HTTP {response.status_code}")
+        return response
+
+    def _normalize(self, raw: dict) -> dict | None:
+        if not isinstance(raw, dict) or not raw.get("id"):
+            return None
+        artists = [_clean_text(a.get("name")) for a in raw.get("artists") or [] if a.get("name")]
+        album = (raw.get("albums") or [{}])[0] if raw.get("albums") else {}
+        cover = album.get("coverUri") or album.get("cover_uri") or raw.get("coverUri") or raw.get("cover_uri") or ""
+        if cover and not cover.startswith("http"):
+            cover = "https://" + cover.replace("%%", "600x600")
+        artwork = {}
+        if cover:
+            artwork = {"150x150": cover, "480x480": cover, "1000x1000": cover}
+        duration_ms = int(raw.get("durationMs") or raw.get("duration_ms") or 0)
+        year = album.get("year")
+        track = _base_track("yandex", raw.get("id"))
+        track.update({
+            "title": _clean_text(raw.get("title") or "?"),
+            "artist": ", ".join(dict.fromkeys(a for a in artists if a)) or "—",
+            "album": _clean_text(album.get("title") or "") or None,
+            "album_id": str(album.get("id") or ""),
+            "year": year,
+            "genre": str(album.get("genre") or "").strip().lower() or None,
+            "version": _clean_text(raw.get("version") or "") or None,
+            "duration_ms": duration_ms,
+            "artwork": artwork,
+            "stream_url": None,
+            "download_url": None,
+            "permalink": f"https://music.yandex.ru/track/{raw.get('id')}",
+            "playable": bool(raw.get("available", True)) and duration_ms >= 45000,
+            "preview": False,
+            "ext": "mp3",
+        })
+        return track
+
+
+class VkClient:
+    """Неофициальный VK audio API (Kate Mobile). Нужен VK_ACCESS_TOKEN."""
+
+    name = "vk"
+
+    def __init__(self, token: str, user_agent: str, version: str, base_url: str = VK_BASE_URL):
+        self.token = token
+        self.version = version
+        self.base_url = base_url.rstrip("/")
+        self.session = requests.Session()
+        self.session.headers.update({
+            "Accept": "application/json",
+            "User-Agent": user_agent,
+        })
+
+    def _call(self, method: str, params: dict):
+        params = dict(params)
+        params.update({"access_token": self.token, "v": self.version})
+        resp = self.session.get(f"{self.base_url}/{method}", params=params, timeout=20)
+        resp.raise_for_status()
+        try:
+            payload = resp.json()
+        except ValueError as e:
+            raise ProviderError(f"VK: некорректный JSON: {e}") from e
+        if payload.get("error"):
+            err = payload["error"]
+            raise ProviderError(f"VK: {err.get('error_msg') or err}")
+        return payload.get("response")
+
+    def search(self, query: str, limit: int = 10) -> list[dict]:
+        response = self._call("audio.search", {
+            "q": query,
+            "count": max(1, min(limit, 50)),
+            "sort": 0,
+            "autocomplete": 1,
+            "lyrics": 0,
+            "performer_only": 0,
+        })
+        items = (response or {}).get("items") or []
+        return [t for t in (self._normalize(r) for r in items) if t["playable"]]
+
+    def get_track(self, track_id: str) -> dict | None:
+        if not track_id:
+            return None
+        response = self._call("audio.getById", {"audios": track_id})
+        items = response if isinstance(response, list) else []
+        if not items:
+            return None
+        track = self._normalize(items[0])
+        return track if track["playable"] else None
+
+    def get_tracks(self, track_ids: list[str]) -> list[dict]:
+        ids = [str(tid) for tid in track_ids if tid]
+        if not ids:
+            return []
+        try:
+            response = self._call("audio.getById", {"audios": ",".join(ids)})
+        except Exception as e:
+            log.info("VK get_tracks failed: %s", e)
+            return []
+        items = response if isinstance(response, list) else []
+        by_id = {}
+        for raw in items:
+            track = self._normalize(raw)
+            if track["playable"]:
+                by_id[track["id"]] = track
+        return [by_id[tid] for tid in ids if tid in by_id]
+
+    def resolve_stream(self, track: dict) -> str | None:
+        try:
+            fresh = self.get_track(str(track.get("id") or ""))
+        except Exception as e:
+            log.info("VK resolve_stream failed: %s", e)
+            fresh = None
+        if fresh:
+            return fresh.get("download_url") or fresh.get("stream_url")
+        return track.get("download_url") or track.get("stream_url")
+
+    def _normalize(self, raw: dict) -> dict:
+        owner = raw.get("owner_id")
+        native = raw.get("id")
+        key_id = f"{owner}_{native}" if owner is not None and native is not None else str(native or "")
+        track = _base_track("vk", key_id)
+        album = raw.get("album") or {}
+        thumb = album.get("thumb") or {}
+        artwork = {}
+        if thumb.get("photo_300"):
+            artwork["150x150"] = thumb["photo_300"]
+            artwork["480x480"] = thumb["photo_300"]
+        if thumb.get("photo_600"):
+            artwork["480x480"] = thumb["photo_600"]
+            artwork["1000x1000"] = thumb["photo_600"]
+        if thumb.get("photo_1200"):
+            artwork["1000x1000"] = thumb["photo_1200"]
+        url = raw.get("url") or ""
+        ext = "m3u8" if ".m3u8" in url else "mp3"
+        is_stub = "audio_api_unavailable" in url or "аудио доступно" in str(raw.get("title") or "").lower()
+        track.update({
+            "title": raw.get("title") or "?",
+            "artist": raw.get("artist") or "—",
+            "album": album.get("title") or None,
+            "album_id": str(album.get("id") or ""),
+            "year": None,
+            "genre": None,
+            "duration_ms": int(raw.get("duration") or 0) * 1000,
+            "artwork": artwork,
+            "stream_url": url or None,
+            "download_url": url or None,
+            "permalink": None,
+            "playable": bool(url) and not is_stub and not raw.get("is_restricted"),
+            "preview": False,
+            "ext": ext,
+        })
+        return track
+
+
+class YouTubeClient:
+    """YouTube Music через yt-dlp + резервный YouTube-поиск «Official audio»/«audio»."""
+
+    name = "youtube"
+
+    def __init__(self, binary: str = YTDLP_BIN):
+        self.binary = binary
+
+    def _run(self, args: list[str], timeout: int = 90) -> str:
+        if shutil.which(self.binary) is None:
+            raise ProviderError("yt-dlp не установлен")
+        proc = subprocess.run(
+            [self.binary, "--no-warnings", "--ignore-errors", *args],
+            capture_output=True,
+            text=True,
+            timeout=timeout,
+        )
+        return proc.stdout
+
+    def _lines(self, out: str) -> list[dict]:
+        tracks: list[dict] = []
+        for line in out.splitlines():
+            parts = line.split("\t", 3)
+            if len(parts) < 2 or not parts[0]:
+                continue
+            video_id = parts[0].strip()
+            if not re.fullmatch(r"[A-Za-z0-9_-]{11}", video_id):
+                continue
+            tracks.append(self._normalize(
+                video_id, parts[1],
+                parts[2] if len(parts) > 2 else "",
+                parts[3] if len(parts) > 3 else "",
+            ))
+        return [t for t in tracks if t["playable"]]
+
+    def _search_music(self, query: str, count: int) -> list[dict]:
+        out = self._run([
+            "--flat-playlist",
+            "--print", "%(id)s\t%(title)s\t%(duration)s\t%(uploader)s",
+            f"https://music.youtube.com/search?q={quote(query)}",
+        ], timeout=60)
+        return self._lines(out)
+
+    def _search_youtube(self, query: str, count: int, suffix: str) -> list[dict]:
+        out = self._run([
+            "--flat-playlist",
+            "--print", "%(id)s\t%(title)s\t%(duration)s\t%(uploader)s",
+            f"ytsearch{count}:{query} {suffix}",
+        ], timeout=60)
+        tracks = self._lines(out)
+        needle = suffix.lower()
+        return [t for t in tracks if needle in str(t.get("title") or "").lower()]
+
+    def _search_plain(self, query: str, count: int) -> list[dict]:
+        out = self._run([
+            "--flat-playlist",
+            "--print", "%(id)s\t%(title)s\t%(duration)s\t%(uploader)s",
+            f"ytsearch{count}:{query}",
+        ], timeout=60)
+        return self._lines(out)
+
+    def _collect_renderers(self, data, count: int) -> list[dict]:
+        tracks: list[dict] = []
+        seen: set[str] = set()
+
+        def walk(node) -> None:
+            if isinstance(node, dict):
+                vr = node.get("videoRenderer")
+                if isinstance(vr, dict):
+                    vid = vr.get("videoId")
+                    if (
+                        isinstance(vid, str)
+                        and re.fullmatch(r"[A-Za-z0-9_-]{11}", vid)
+                        and vid not in seen
+                    ):
+                        seen.add(vid)
+                        title = _runs_text(vr.get("title"))
+                        length = _runs_text(vr.get("lengthText"))
+                        owner = _runs_text(vr.get("ownerText")) or _runs_text(
+                            vr.get("longBylineText")
+                        )
+                        seconds = _parse_duration_ms(length) // 1000
+                        tracks.append(self._normalize(vid, title, seconds, owner))
+                for value in node.values():
+                    walk(value)
+            elif isinstance(node, list):
+                for value in node:
+                    walk(value)
+
+        walk(data)
+        return [t for t in tracks if t.get("playable")][:count]
+
+    def _search_api(self, query: str, count: int) -> list[dict]:
+        """Быстрый поиск через внутренний JSON API YouTube."""
+        url = (
+            "https://www.youtube.com/youtubei/v1/search"
+            "?key=AIzaSyAO_FJ2SlqU8Q4STEHLGCilw_Y9_11qcW8"
+        )
+        body = {
+            "context": {
+                "client": {
+                    "clientName": "WEB",
+                    "clientVersion": "2.20240101.00.00",
+                    "hl": "en",
+                    "gl": "US",
+                }
+            },
+            "query": query,
+        }
+        headers = {
+            "Content-Type": "application/json",
+            "User-Agent": (
+                "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 "
+                "(KHTML, like Gecko) Chrome/124.0 Safari/537.36"
+            ),
+            "X-YouTube-Client-Name": "1",
+            "X-YouTube-Client-Version": "2.20240101.00.00",
+        }
+        resp = requests.post(url, json=body, headers=headers, timeout=6)
+        resp.raise_for_status()
+        return self._collect_renderers(resp.json(), count)
+
+    def _search_html(self, query: str, count: int) -> list[dict]:
+        """Резервный поиск через HTML-страницу YouTube (без yt-dlp)."""
+        headers = {
+            "User-Agent": (
+                "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 "
+                "(KHTML, like Gecko) Chrome/124.0 Safari/537.36"
+            ),
+            "Accept-Language": "en-US,en;q=0.9",
+        }
+        resp = requests.get(
+            "https://www.youtube.com/results",
+            params={"search_query": query},
+            headers=headers,
+            timeout=6,
+        )
+        resp.raise_for_status()
+        marker = "ytInitialData = "
+        idx = resp.text.find(marker)
+        if idx < 0:
+            return []
+        data, _ = json.JSONDecoder().raw_decode(resp.text[idx + len(marker):])
+        return self._collect_renderers(data, count)
+
+    def search(self, query: str, limit: int = 10) -> list[dict]:
+        count = max(1, min(limit, 10))
+        for method in (self._search_api, self._search_html):
+            try:
+                fast = method(query, count)
+                if fast:
+                    return fast
+            except Exception as e:
+                log.info("YouTube %s failed: %s", method.__name__, e)
+        from concurrent.futures import ThreadPoolExecutor
+
+        buckets: dict[str, list[dict]] = {
+            "music": [], "official": [], "audio": [], "plain": [],
+        }
+        with ThreadPoolExecutor(max_workers=3) as pool:
+            jobs = {
+                "music": pool.submit(self._search_music, query, count),
+                "official": pool.submit(self._search_youtube, query, count, "Official audio"),
+                "audio": pool.submit(self._search_youtube, query, count, "audio"),
+            }
+            for name, job in jobs.items():
+                try:
+                    buckets[name] = job.result(timeout=75)
+                except Exception as e:
+                    log.info("YouTube %s search failed: %s", name, e)
+
+        out: list[dict] = []
+        seen: set[str] = set()
+        for bucket in (buckets["official"], buckets["music"], buckets["audio"]):
+            for track in bucket:
+                if track["id"] in seen:
+                    continue
+                seen.add(track["id"])
+                out.append(track)
+        if not out:
+            try:
+                buckets["plain"] = self._search_plain(query, count)
+            except Exception as e:
+                log.info("YouTube plain search failed: %s", e)
+            for track in buckets["plain"]:
+                if track["id"] in seen:
+                    continue
+                seen.add(track["id"])
+                out.append(track)
+        return out
+
+    def get_track(self, track_id: str) -> dict | None:
+        if not track_id:
+            return None
+        out = self._run([
+            "--skip-download",
+            "--print", "%(id)s\t%(title)s\t%(duration)s\t%(uploader)s",
+            f"https://www.youtube.com/watch?v={track_id}",
+        ], timeout=120)
+        for line in out.splitlines():
+            parts = line.split("\t", 3)
+            if len(parts) >= 2 and parts[0] == track_id:
+                track = self._normalize(
+                    parts[0], parts[1],
+                    parts[2] if len(parts) > 2 else "",
+                    parts[3] if len(parts) > 3 else "",
+                )
+                return track if track["playable"] else None
+        return None
+
+    def get_track_for_row(self, track_id: str, row: dict) -> dict | None:
+        if not track_id:
+            return None
+        title = _clean_text(row.get("title") or "?")
+        artist = _clean_text(row.get("artist") or "")
+        duration_ms = int(row.get("duration_ms") or 0)
+        track = self._normalize(track_id, title, duration_ms / 1000 if duration_ms else 0, artist)
+        track["title"] = title
+        track["artist"] = artist or track.get("artist") or "YouTube Music"
+        track["duration_ms"] = duration_ms or track.get("duration_ms") or 0
+        return track
+
+    def get_tracks(self, track_ids: list[str]) -> list[dict]:
+        out: list[dict] = []
+        for tid in track_ids:
+            try:
+                track = self.get_track(tid)
+            except Exception as e:
+                log.info("YouTube get_track(%s) failed: %s", tid, e)
+                continue
+            if track:
+                out.append(track)
+        return out
+
+    def resolve_stream(self, track: dict) -> str | None:
+        track_id = track.get("id")
+        return f"https://www.youtube.com/watch?v={track_id}" if track_id else None
+
+    def direct_audio_url(self, track_id: str) -> str | None:
+        """Прямая аудио-ссылка googlevideo через yt-dlp -g (для стрима без конвертации)."""
+        if not track_id:
+            return None
+        try:
+            proc = subprocess.run(
+                [self.binary, "--no-warnings", "--no-playlist",
+                 "-f", "bestaudio/best", "-g",
+                 f"https://www.youtube.com/watch?v={track_id}"],
+                capture_output=True, text=True, timeout=60,
+            )
+        except Exception as e:
+            log.info("YouTube -g failed: %s", e)
+            return None
+        for line in (proc.stdout or "").splitlines():
+            line = line.strip()
+            if line.startswith("http"):
+                return line
+        return None
+
+    def open_audio(self, url: str, range_header: str | None = None):
+        """Проксирует googlevideo-поток с поддержкой Range."""
+        headers = {
+            "Accept": "*/*",
+            "User-Agent": (
+                "Mozilla/5.0 (Windows NT 10.0; Win64; x64) "
+                "AppleWebKit/537.36 (KHTML, like Gecko) Chrome/124.0 Safari/537.36"
+            ),
+        }
+        if range_header:
+            headers["Range"] = range_header
+        response = requests.get(
+            url, headers=headers, stream=True,
+            timeout=(5, 60), allow_redirects=True,
+        )
+        if response.status_code >= 400:
+            response.close()
+            raise ProviderError(f"YouTube: audio HTTP {response.status_code}")
+        return response
+
+    def _normalize(self, video_id: str, title: str, duration, uploader: str) -> dict:
+        track = _base_track("youtube", video_id)
+        try:
+            seconds = int(float(duration))
+        except (TypeError, ValueError):
+            seconds = 0
+        title = _clean_text(title or "?")
+        artist = _clean_text(uploader or "")
+        parts = re.split(r"\s*[-–—]\s+", title, maxsplit=1)
+        if len(parts) == 2:
+            left, right = parts[0].strip(), parts[1].strip()
+            if left and right and len(left) <= 40 and not left.lower().startswith(
+                ("official", "audio", "music", "video")
+            ):
+                artist, title = left, right
+        if not artist or artist.upper() == "NA":
+            artist = "YouTube Music"
+        watch = f"https://www.youtube.com/watch?v={video_id}"
+        track.update({
+            "title": title,
+            "artist": artist,
+            "album": None,
+            "album_id": "",
+            "year": None,
+            "genre": None,
+            "duration_ms": seconds * 1000,
+            "artwork": {
+                "150x150": f"https://i.ytimg.com/vi/{video_id}/default.jpg",
+                "480x480": f"https://i.ytimg.com/vi/{video_id}/hqdefault.jpg",
+                "1000x1000": f"https://i.ytimg.com/vi/{video_id}/maxresdefault.jpg",
+            },
+            "stream_url": watch,
+            "download_url": watch,
+            "permalink": watch,
+            "playable": bool(video_id) and (seconds == 0 or seconds >= 45),
+            "preview": False,
+            "ext": "yt",
+        })
+        return track
+
+
+class WikimediaCommonsClient:
+    """Wikimedia Commons: свободные аудио/музыка, прямые OGG/MP3/FLAC без ключей."""
+
+    name = "commons"
+
+    def __init__(self, base_url: str = COMMONS_API_URL):
+        self.base_url = base_url
+        self.session = requests.Session()
+        self.session.headers.update({
+            "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 Chrome/124 Safari/537.36",
+            "Referer": "https://commons.wikimedia.org/",
+        })
+
+    def search(self, query: str, limit: int = 10) -> list[dict]:
+        params = {
+            "action": "query",
+            "format": "json",
+            "generator": "search",
+            "gsrsearch": f"filetype:audio {query}",
+            "gsrnamespace": 6,
+            "gsrlimit": max(1, min(limit, 20)),
+            "prop": "imageinfo",
+            "iiprop": "url|size|mime|extmetadata",
+            "iiurlwidth": 300,
+        }
+        resp = self.session.get(self.base_url, params=params, timeout=20)
+        resp.raise_for_status()
+        payload = resp.json()
+        pages = ((payload.get("query") or {}).get("pages") or {}).values()
+        out = []
+        for page in pages:
+            track = self._normalize(page)
+            if track and track["playable"]:
+                out.append(track)
+        return out
+
+    def get_track(self, track_id: str) -> dict | None:
+        if not track_id:
+            return None
+        params = {
+            "action": "query",
+            "format": "json",
+            "pageids": track_id,
+            "prop": "imageinfo",
+            "iiprop": "url|size|mime|extmetadata",
+            "iiurlwidth": 300,
+        }
+        resp = self.session.get(self.base_url, params=params, timeout=20)
+        resp.raise_for_status()
+        pages = ((resp.json().get("query") or {}).get("pages") or {}).values()
+        for page in pages:
+            track = self._normalize(page)
+            if track and track["playable"]:
+                return track
+        return None
+
+    def get_tracks(self, track_ids: list[str]) -> list[dict]:
+        out = []
+        for tid in track_ids:
+            try:
+                track = self.get_track(tid)
+            except Exception as e:
+                log.info("Commons get_track(%s) failed: %s", tid, e)
+                continue
+            if track:
+                out.append(track)
+        return out
+
+    def resolve_stream(self, track: dict) -> str | None:
+        return track.get("download_url") or track.get("stream_url")
+
+    def _normalize(self, page: dict) -> dict | None:
+        info = (page.get("imageinfo") or [{}])[0]
+        mime = str(info.get("mime") or "").lower()
+        if mime not in {
+            "audio/ogg", "application/ogg", "audio/mpeg", "audio/wav",
+            "audio/x-wav", "audio/flac", "audio/x-flac",
+        }:
+            return None
+        url = info.get("url")
+        if not url:
+            return None
+        url = str(url).split("?", 1)[0]
+        duration_ms = _parse_duration_ms(info.get("duration"))
+        title = re.sub(r"^File:", "", str(page.get("title") or "?"))
+        title = re.sub(r"\.(ogg|oga|mp3|wav|flac)$", "", title, flags=re.I)
+        meta = info.get("extmetadata") or {}
+
+        def meta_text(key: str) -> str:
+            value = (meta.get(key) or {}).get("value")
+            value = re.sub(r"<[^>]+>", "", str(value or ""))
+            return _clean_text(value)
+
+        artist = meta_text("Artist") or meta_text("Credit") or "Wikimedia Commons"
+        if len(artist) > 90:
+            artist = artist[:87] + "..."
+        thumb = info.get("thumburl") or ""
+        artwork = {}
+        if thumb and "fileicon" not in thumb:
+            artwork = {"150x150": thumb, "480x480": thumb, "1000x1000": thumb}
+        ext = mime.split("/")[-1].replace("x-", "")
+        track = _base_track("commons", page.get("pageid") or url)
+        track.update({
+            "title": title,
+            "artist": artist,
+            "album": None,
+            "duration_ms": duration_ms,
+            "artwork": artwork,
+            "stream_url": url,
+            "download_url": url,
+            "permalink": info.get("descriptionurl"),
+            "playable": duration_ms == 0 or duration_ms >= 45000,
+            "preview": False,
+            "ext": ext,
+        })
+        return track
+
+
+class DydkiClient:
+    """Dydki.net: популярный MP3-каталог; прямой HTML или Jina Reader при геоблоке."""
+
+    name = "dydki"
+    _BAD = (
+        "минус", "караоке", "cover", "remix", "instrumental", "slowed",
+        "speed up", "8d", "bass boost", "phonk", "ремикс", "кавер",
+        "концерт", "тикток", "tiktok", "parody", "мем", "микс", "сборник",
+        "remake", "reupload", "orig.", "заказ", "acapella", "a cappella",
+        "backing track", "tribute",
+    )
+
+    def __init__(self, base_url: str = DYDKI_BASE_URL, reader_url: str = DYDKI_READER_URL):
+        self.base_url = base_url
+        self.reader_url = reader_url
+        self.session = requests.Session()
+        self.session.headers.update({
+            "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 Chrome/124 Safari/537.36",
+            "Accept": "text/html,application/xhtml+xml",
+            "Referer": "https://dydki.net/",
+        })
+
+    def _fetch(self, query: str) -> str:
+        direct = self.base_url + "/?mp3=" + quote(query)
+        try:
+            resp = self.session.get(direct, timeout=6, allow_redirects=True)
+            if resp.status_code == 200 and 'class="chkd"' in resp.text:
+                return resp.text
+        except Exception as e:
+            log.info("Dydki direct failed: %s", e)
+        reader = self.reader_url + "?mp3=" + quote(query)
+        resp = self.session.get(
+            reader,
+            timeout=40,
+            headers={"X-Return-Format": "html", "Accept": "text/html"},
+        )
+        resp.raise_for_status()
+        if 'class="chkd"' not in resp.text:
+            raise ProviderError("Dydki: не удалось получить HTML с результатами")
+        return resp.text
+
+    def search(self, query: str, limit: int = 10) -> list[dict]:
+        html_text = self._fetch(query)
+        tracks = self._parse(html_text, query)
+        return tracks[:max(1, min(limit, 20))]
+
+    def get_track(self, track_id: str) -> dict | None:
+        return None
+
+    def get_track_for_row(self, track_id: str, row: dict) -> dict | None:
+        title = (row.get("title") or "").strip()
+        artist = (row.get("artist") or "").strip()
+        want_title = _norm_text(title)
+        want_artist = _norm_text(artist)
+        want_dur = int(row.get("duration_ms") or 0)
+        queries = []
+        if artist and title:
+            queries.append(f"{artist} {title}")
+        if title:
+            queries.append(title)
+        best: dict | None = None
+        best_score = 0
+        for query in queries:
+            try:
+                tracks = self.search(query, 20)
+            except Exception:
+                continue
+            for track in tracks:
+                if str(track.get("id")) == str(track_id):
+                    return track
+                got_title = _norm_text(track.get("title") or "")
+                got_artist = _norm_text(track.get("artist") or "")
+                score = 0
+                if want_title and got_title == want_title:
+                    score += 6
+                elif want_title and (want_title in got_title or got_title in want_title):
+                    score += 3
+                if want_artist and want_artist in got_artist:
+                    score += 2
+                if want_dur and track.get("duration_ms"):
+                    diff = abs(int(track["duration_ms"]) - want_dur)
+                    if diff <= 3000:
+                        score += 3
+                    elif diff <= 12000:
+                        score += 1
+                if score > best_score:
+                    best_score = score
+                    best = track
+        return best if best_score >= 3 else None
+
+    def get_tracks(self, track_ids: list[str]) -> list[dict]:
+        return []
+
+    def resolve_stream(self, track: dict) -> str | None:
+        return track.get("download_url") or track.get("stream_url")
+
+    def _parse(self, html_text: str, query: str) -> list[dict]:
+        blocks = re.split(r'(?=<div class="chkd" data-mp3=")', html_text)
+        q = _norm_text(query)
+        out: list[dict] = []
+        seen: set[str] = set()
+        for block in blocks[1:]:
+            url_match = re.search(r'data-mp3="([^"]+)"', block)
+            artist_match = re.search(r'class="track__artist"[^>]*>(.*?)</a>', block, re.S)
+            title_match = re.search(r'class="track__title"[^>]*>(.*?)</a>', block, re.S)
+            if not (url_match and artist_match and title_match):
+                continue
+            artist = _clean_text(re.sub(r"<[^>]+>", "", artist_match.group(1)))
+            title = _clean_text(re.sub(r"<[^>]+>", "", title_match.group(1)))
+            audio_url = html.unescape(url_match.group(1))
+            if not artist or not title or not audio_url.startswith("http"):
+                continue
+            text = _norm_text(f"{artist} {title}")
+            if any(word in text for word in self._BAD if word not in q):
+                continue
+            if "#" in text or text.startswith("dj ") or " dj " in text:
+                if "dj" not in q:
+                    continue
+            qtokens = [token for token in q.split() if len(token) > 2]
+            if qtokens:
+                covered = sum(1 for token in qtokens if token in text)
+                if covered < min(2, len(qtokens)):
+                    continue
+            identity = f"{_norm_text(title)}|{_norm_text(artist)}"
+            if identity in seen:
+                continue
+            seen.add(identity)
+            dur_match = re.search(r'class="dur">([^<]+)</span>', block)
+            duration_ms = _parse_duration_ms(dur_match.group(1)) if dur_match else 0
+            if duration_ms and duration_ms < 45000:
+                continue
+            link_match = re.search(r'class="link[^"]*" href="([^"]+)"', block)
+            permalink = self.base_url + link_match.group(1).lstrip("/") if link_match else None
+            native_id = hashlib.sha1(audio_url.encode()).hexdigest()[:20]
+            track = _base_track("dydki", native_id)
+            track.update({
+                "title": title,
+                "artist": artist,
+                "album": None,
+                "duration_ms": duration_ms,
+                "artwork": {},
+                "stream_url": audio_url,
+                "download_url": audio_url,
+                "permalink": permalink,
+                "playable": duration_ms == 0 or duration_ms >= 45000,
+                "preview": False,
+                "ext": "mp3",
+            })
+            out.append(track)
+        return out
+
+
+class HumyClient:
+    """Провайдер Humy (https://app.humy.xyz/music/api/). Основной источник поиска.
+    Работает синхронно через requests; вызовы оборачиваются в asyncio.to_thread.
+    Яндекс и остальные провайдеры используются только как фолбэк при ошибке Humy.
+    """
+
+    name = "humy"
+
+    def __init__(self, token: str = "", base_url: str = "https://app.humy.xyz",
+                 timeout: float = 25.0):
+        self.token = token
+        self.base = base_url.rstrip("/") + "/music/api/"
+        self.timeout = timeout
+        self.session = requests.Session()
+        self.session.headers.update({
+            "User-Agent": "Mozilla/5.0 (iPhone; CPU iPhone OS 18_7 like Mac OS X) AppleWebKit/605.1.15",
+            "Referer": "https://app.humy.xyz/music/",
+            "Accept": "application/json",
+        })
+        if token:
+            self.session.headers["Authorization"] = "Bearer " + token
+
+    def _request(self, method: str, path: str, **kw) -> dict:
+        timeout = kw.pop("timeout", self.timeout)
+        r = self.session.request(method, self.base + path, timeout=timeout, **kw)
+        try:
+            data = r.json()
+        except ValueError:
+            data = {}
+        if r.status_code >= 400:
+            raise ProviderError(data.get("error") or f"HTTP {r.status_code}")
+        return data
+
+    @staticmethod
+    def _norm_duration(value) -> int:
+        try:
+            d = int(value or 0)
+        except (TypeError, ValueError):
+            return 0
+        # Humy может отдавать длительность в секундах — приводим к мс.
+        return d if d >= 1000 else d * 1000
+
+    def search(self, query: str, limit: int = 10) -> list[dict]:
+        data = self._request("GET", "search", params={"q": query})
+        out: list[dict] = []
+        for t in (data.get("tracks") or [])[: max(1, min(limit, 50))]:
+            key = t.get("key")
+            if not key:
+                continue
+            duration_ms = self._norm_duration(t.get("duration"))
+            art = t.get("art") or ""
+            out.append({
+                "provider": "humy",
+                "id": key,
+                "key": f"humy:{key}",
+                "title": t.get("title") or "?",
+                "artist": t.get("artist") or "—",
+                "album": t.get("album") or None,
+                "duration_ms": duration_ms,
+                "cover": art,
+                "artwork": {"480x480": art} if art else {},
+                "stream_url": None,
+                "download_url": None,
+                "permalink": f"https://app.humy.xyz/music/track/{key}",
+                "playable": duration_ms >= 45000,
+                "preview": False,
+                "ext": "mp3",
+            })
+        return out
+
+    def resolve_stream(self, track: dict) -> str | None:
+        key = str(track.get("id") or track.get("key") or "")
+        if key.startswith("humy:"):
+            key = key.split(":", 1)[1]
+        if not key:
+            return None
+        body = {"key": key, "wait": True}
+        for _ in range(20):  # до ~10 с ожидания готового потока
+            try:
+                data = self._request("POST", "prepare", json=body)
+            except Exception:
+                time.sleep(0.5)
+                continue
+            state = data.get("state")
+            if state in ("ready", "streaming") and data.get("url"):
+                return urljoin("https://app.humy.xyz", data["url"])
+            if state == "failed":
+                raise ProviderError(data.get("error") or "prepare failed")
+            time.sleep(0.5)
+        raise ProviderError("Humy prepare timeout")
+
+    def get_track_for_row(self, track_id: str, row: dict) -> dict | None:
+        track = dict(row or {})
+        track["provider"] = "humy"
+        track["id"] = track_id
+        track["key"] = f"humy:{track_id}"
+        try:
+            url = self.resolve_stream(track)
+        except Exception:
+            url = None
+        track["stream_url"] = url
+        track["download_url"] = url
+        return track
+
+    def get_track(self, track_id: str) -> dict | None:
+        try:
+            url = self.resolve_stream({"id": track_id})
+        except Exception:
+            url = None
+        return {
+            "provider": "humy",
+            "id": track_id,
+            "key": f"humy:{track_id}",
+            "title": "?",
+            "artist": "?",
+            "duration_ms": 0,
+            "stream_url": url,
+            "download_url": url,
+            "playable": False,
+            "ext": "mp3",
+        }
+
+
+def _init_providers() -> dict:
+    """Инициализация всех источников. Падение одного не роняет сервис."""
+    providers: dict[str, object] = {}
+    if shutil.which(YTDLP_BIN) is not None:
+        try:
+            providers["youtube"] = YouTubeClient()
+            log.info("YouTube Music готов (yt-dlp)")
+        except Exception:
+            log.exception("YouTube Music недоступен")
+    else:
+        log.warning("yt-dlp не установлен — YouTube недоступен")
+    try:
+        providers["audius"] = AudiusClient(AUDIUS_BASE_URL, AUDIUS_BEARER, AUDIUS_API_KEY)
+        log.info("Audius готов")
+    except Exception:
+        log.exception("Audius недоступен")
+    try:
+        providers["archive"] = InternetArchiveClient()
+        log.info("Internet Archive готов")
+    except Exception:
+        log.exception("Internet Archive недоступен")
+    try:
+        providers["musicbrainz"] = MusicBrainzClient()
+        log.info("MusicBrainz готов")
+    except Exception:
+        log.exception("MusicBrainz недоступен")
+    try:
+        providers["lastfm"] = LastFmClient()
+        log.info("Last.fm %s", "готов" if LASTFM_API_KEY else "без ключа — пропущен")
+    except Exception:
+        log.exception("Last.fm недоступен")
+    try:
+        providers["discogs"] = DiscogsClient()
+        log.info("Discogs %s", "готов" if DISCOGS_TOKEN else "без токена — пропущен")
+    except Exception:
+        log.exception("Discogs недоступен")
+    if not providers:
+        raise RuntimeError("ни один музыкальный провайдер не доступен")
+    return providers
+
+
+_PROVIDER_WEIGHT = {
+    "dydki": 32,
+    "youtube": 30,
+    "yandex": 28,
+    "kuwo": 24,
+    "jiosaavn": 22,
+    "soundcloud": 4,
+    "audius": 33,
+    "jamendo": 3,
+    "ftu": 2,
+    "openverse": 2,
+    "ccmixter": 2,
+    "archive": -120,
+    "commons": 5,
+    "vk": 12,
+}
+
+_JUNK_WORDS = (
+    "karaoke", "instrumental", "in the style of", "originally performed",
+    "made famous", "tribute", "backing track", "ringtone", "片段", "铃声", "试听",
+    "reaction", "reacts", "react", "reaccion", "reacción", "podcast", "interview",
+    "documentary", "explained", "making of", "behind the scenes", "tutorial",
+    "guitar cover", "piano cover", "drum cover", "8d audio", "bass boosted",
+    "slowed", "reverb", "medley", "mashup", "remix", "cover", "bootleg",
+    "flip", "edit", "learn english", "nauka", "just dance", "sundance",
+    "abrissbirne", "videoo", "midifind", "trump", "parody", "sings",
+    "ai cover", "ai version", "techno", "dnb", "nightcore", "dab",
+    "meme", "funny", "prank", "shorts", "混音", "multitrack",
+    "учим английский", "английский", "翻奏", "翻唱", "伴奏", "翻自",
+    "rehearsal", "grammys", "songs on the couch", "pronunciation",
+    "spoken word", "audiobook", "episodio", "choreography", "reupload",
+    "remake", "перевод", "субтитр", "what makes", "mix great",
+    "talang", "tv4", "the voice", "x factor", "xfactor", "got talent",
+    "audition", "talent show", "live at", "live performance", "concert",
+    "tour", "idol", "battle rounds", "blind audition",
+)
+
+_LIVE_ALBUM_MARKERS = (
+    "live", "concert", "tour", "festival", "broadcast", "manila", "yokohama",
+    "bucharest", "copenhagen", "tokyo", "wembley", "santiago", "moscow",
+    "new york", "los angeles", "paris", "london", "rio", "1992", "1996",
+    "1997", "1987",
+)
+_COMPILATION_ALBUM_MARKERS = (
+    "greatest hits", "best of", "anthology", "collection", "essential",
+    "definitive", "hits", "compilation", "сборник", "лучшее", "избранное",
+)
+
+_GENERIC_ARTISTS = {
+    "youtube music", "youtube", "openverse", "internet archive", "ccmixter",
+    "—", "", "na", "n a",
+}
+
+
+def _norm_text(value) -> str:
+    text = html.unescape(str(value or "")).lower()
+    text = re.sub(r"[^\w\s]+", " ", text, flags=re.UNICODE)
+    return re.sub(r"\s+", " ", text).strip()
+
+
+def _track_identity(track: dict) -> str:
+    title = re.sub(r"[^\w]+", "", _norm_text(track.get("title")), flags=re.UNICODE)
+    artist = _norm_text(track.get("artist"))
+    if artist in _GENERIC_ARTISTS:
+        return title or track_key(track)
+    artist_key = re.sub(r"[^\w]+", "", artist, flags=re.UNICODE)
+    return f"{title}|{artist_key}" if title else track_key(track)
+
+
+def _is_junk_track(track: dict, query: str) -> bool:
+    q = _norm_text(query)
+    if any(word in q for word in ("karaoke", "instrumental", "cover", "remix", "ringtone")):
+        return False
+    text = _norm_text(
+        f"{track.get('title') or ''} {track.get('artist') or ''}"
+        f" {track.get('album') or ''} {track.get('version') or ''}"
+    )
+    return any(word in text for word in _JUNK_WORDS)
+
+
+def _score_track(track: dict, query: str) -> int:
+    q = _norm_text(query)
+    title = _norm_text(track.get("title"))
+    artist = _norm_text(track.get("artist"))
+    album = _norm_text(track.get("album"))
+    version = _norm_text(track.get("version"))
+    if not q:
+        return 0
+
+    score = _PROVIDER_WEIGHT.get(str(track.get("provider") or ""), 0)
+    score += max(0, 24 - int(track.get("_rank") or 0) * 3)
+    tokens = [token for token in q.split() if token]
+    title_tokens = set(title.split())
+    artist_tokens = set(artist.split())
+
+    if q in title:
+        score += 70
+    if q in artist:
+        score += 45
+    if title == q:
+        score += 60
+    if title and all(token in tokens for token in title_tokens):
+        score += 20
+    if artist_tokens and all(token in tokens for token in artist_tokens):
+        score += 150
+
+    for token in tokens:
+        if token in title_tokens:
+            score += 14
+        elif token in title:
+            score += 7
+        if token in artist_tokens:
+            score += 12
+        elif token in artist:
+            score += 5
+        if token in album:
+            score += 2
+
+    covered = sum(1 for token in tokens if token in title or token in artist)
+    score += int(25 * covered / max(1, len(tokens)))
+
+    # Перезаливы с точным названием в заголовке, но чужим исполнителем
+    # (SoundCloud/Audius-аплоады) не должны обгонять официальные каталоги.
+    provider = str(track.get("provider") or "")
+    if provider in {"soundcloud", "audius", "archive"} and q in title:
+        if artist not in _GENERIC_ARTISTS and not any(token in artist for token in tokens):
+            score -= 140
+    if provider == "archive" and artist in _GENERIC_ARTISTS:
+        score -= 100
+    if provider == "kuwo":
+        if len(tokens) > 1 and not any(token in artist for token in tokens):
+            score -= 45
+        if not re.search(r"[\u4e00-\u9fff]", q) and re.search(r"[\u4e00-\u9fff]", title):
+            score -= 50
+    if "#" in title:
+        score -= 30
+    # Официальные студийные релизы важнее каверов, концертников и сборников.
+    if album:
+        if any(marker in album for marker in _LIVE_ALBUM_MARKERS):
+            score -= 95
+        if any(marker in album for marker in _COMPILATION_ALBUM_MARKERS):
+            score -= 65
+        if title and (album == title or album.startswith(title + " ") or title in album):
+            score += 38
+    else:
+        score -= 12
+    if version:
+        score -= 60
+    if track.get("genre"):
+        score += 4
+    text = f"{title} {artist} {album} {version}"
+    if re.search(r"\b(19|20)\d{2}\b", text):
+        score -= 60
+    if (
+        len(tokens) > 1
+        and artist
+        and artist not in _GENERIC_ARTISTS
+        and not any(token in artist for token in tokens)
+    ):
+        score -= 55
+    penalties = {
+        "karaoke": -140,
+        "instrumental": -70,
+        "in the style of": -100,
+        "originally performed": -100,
+        "made famous": -100,
+        "tribute": -70,
+        "backing track": -100,
+        "ringtone": -120,
+        "片段": -140,
+        "铃声": -140,
+        "试听": -140,
+        "remix": -30,
+        "cover": -35,
+        "live": -18,
+        "lyrics": -12,
+        "lyric video": -35,
+        "sped up": -60,
+        "slowed": -30,
+        "nightcore": -80,
+        "8d audio": -60,
+        "bass boosted": -50,
+        "bass boost": -50,
+        "bootleg": -45,
+        "mashup": -35,
+        "flip": -25,
+        "edit": -18,
+        "mix": -12,
+        "trap": -15,
+        "piano version": -30,
+        "фортепиан": -30,
+        "混音": -60,
+        "flac": -25,
+        "sleep": -60,
+        "subtitles": -20,
+        "sub español": -20,
+        "가사": -20,
+        "study": -40,
+        "studying": -40,
+        "analysis": -40,
+        "episode": -25,
+        "classical guitar": -20,
+    }
+    for word, penalty in penalties.items():
+        if word in text and word not in q:
+            score += penalty
+
+    if "official audio" in text or "(audio)" in text or " audio" in text:
+        score += 25
+    if "official music video" in text:
+        score += 8
+    if artist not in _GENERIC_ARTISTS:
+        score += 8
+    elif provider == "youtube":
+        score -= 25
+
+    duration_ms = int(track.get("duration_ms") or 0)
+    if not duration_ms:
+        score -= 5
+    if duration_ms:
+        if duration_ms < 45000:
+            score -= 300
+        elif duration_ms > 20 * 60 * 1000:
+            score -= 100
+        elif duration_ms > 15 * 60 * 1000:
+            score -= 40
+        else:
+            score += 5
+    if len(title) > 80:
+        score -= 40
+    if track.get("artwork"):
+        score += 3
+    return score
+
+
+# Приоритет источника для воспроизведения: быстрые прямые CDN — выше.
+_PLAYBACK_PREFERENCE = {
+    "audius": 100,
+    "dydki": 90,
+    "archive": 70,
+    "jiosaavn": 60,
+    "jamendo": 60,
+    "kuwo": 55,
+    "ftu": 55,
+    "soundcloud": 50,
+    "openverse": 50,
+    "ccmixter": 50,
+    "commons": 50,
+    "yandex": 45,
+    "vk": 45,
+    "youtube": 40,
+}
+
+
+def _prepare_candidate(raw_track: dict, query: str, idx: int) -> dict | None:
+    """Нормализует кандидата; метаданные (не playable) оставляем как якоря."""
+    track = dict(raw_track)
+    track["_rank"] = idx
+    if not track.get("playable", True):
+        return track
+    if track.get("provider") == "youtube":
+        title = track.get("title") or ""
+        artist = track.get("artist") or ""
+        tokens = _norm_text(query).split()
+        if not any(token in _norm_text(artist) for token in tokens):
+            parts = re.split(r"\s*[-–—]\s+", title, maxsplit=1)
+            if len(parts) == 2:
+                left, right = parts[0].strip(), parts[1].strip()
+                if left and right and len(left) <= 40:
+                    track = dict(track, artist=left, title=right)
+    duration_ms = int(track.get("duration_ms") or 0)
+    if duration_ms and duration_ms < 45000:
+        return None
+    if _is_junk_track(track, query):
+        return None
+    return track
+
+
+def _merge_organism(collected: list[dict], query: str, limit: int) -> list[dict]:
+    """Сливает источники: дедуп по ISRC, иначе по названию+исполнителю."""
+    # 1) Переносим ISRC с метаданных на играбельные дубли.
+    anchors: dict[str, str] = {}
+    for track in collected:
+        if not track.get("playable", True) and track.get("isrc"):
+            anchors.setdefault(_track_identity(track), track["isrc"])
+    for track in collected:
+        if track.get("playable", True) and not track.get("isrc"):
+            isrc = anchors.get(_track_identity(track))
+            if isrc:
+                track["isrc"] = isrc
+
+    # 2) Группировка: ISRC приоритетнее, иначе title+artist.
+    groups: dict[str, list[dict]] = {}
+    order: list[str] = []
+    for track in collected:
+        isrc = str(track.get("isrc") or "").strip().upper()
+        key = f"isrc:{isrc}" if isrc else "id:" + _track_identity(track)
+        if key not in groups:
+            groups[key] = []
+            order.append(key)
+        groups[key].append(track)
+
+    # 3) Лучший играбельный представитель + обогащение метаданными.
+    merged_out: list[dict] = []
+    for key in order:
+        group = groups[key]
+        playable = [t for t in group if t.get("playable", True)]
+        if not playable:
+            continue
+        best = max(
+            playable,
+            key=lambda t: (
+                _PLAYBACK_PREFERENCE.get(str(t.get("provider") or ""), 0),
+                _PROVIDER_WEIGHT.get(str(t.get("provider") or ""), 0),
+                _score_track(t, query),
+                -int(t.get("_rank") or 0),
+            ),
+        )
+        merged = dict(best)
+        for src in group:
+            if src is best:
+                continue
+            for field in ("isrc", "album", "year", "genre", "artwork"):
+                if not merged.get(field) and src.get(field):
+                    merged[field] = src[field]
+            if not merged.get("popularity") and src.get("popularity"):
+                merged["popularity"] = src["popularity"]
+        merged_out.append(merged)
+
+    merged_out.sort(key=lambda t: -_score_track(t, query))
+
+    # 4) Финальный дедуп по title+artist (на случай разных ISRC/пустых).
+    out: list[dict] = []
+    seen: set[str] = set()
+    for track in merged_out:
+        identity = _track_identity(track)
+        if identity in seen:
+            continue
+        seen.add(identity)
+        out.append(track)
+        if len(out) >= limit:
+            break
+    return out
+
+
+async def search_all(query: str, limit: int = RESULTS_LIMIT) -> list[dict]:
+    """«Организм» поиска: параллельно опрашивает источники, сливает и ранжирует."""
+    providers = list(PROVIDERS.values())
+    if not providers:
+        return []
+    per = max(8, min(limit, 20))
+    hard = max(2.0, ORGANISM_HARD_DEADLINE)
+    soft = max(0.5, min(ORGANISM_SOFT_DEADLINE, hard))
+
+    tasks: dict[asyncio.Task, object] = {}
+    for provider in providers:
+        task = asyncio.create_task(asyncio.wait_for(
+            asyncio.to_thread(provider.search, query, per), timeout=hard,
+        ))
+        tasks[task] = provider
+
+    collected: list[dict] = []
+
+    def _take(done) -> None:
+        for task in done:
+            provider = tasks[task]
+            try:
+                result = task.result()
+            except Exception as e:
+                log.warning("%s: поиск не удался: %s", getattr(provider, "name", "?"), e)
+                continue
+            for idx, raw_track in enumerate(result or []):
+                candidate = _prepare_candidate(raw_track, query, idx)
+                if candidate is not None:
+                    collected.append(candidate)
+
+    # Все источники стартуют параллельно; быстрый HTML-поиск YouTube успевает в soft-окно.
+    done, pending = await asyncio.wait(tasks.keys(), timeout=soft)
+    _take(done)
+
+    playable = sum(1 for t in collected if t.get("playable", True))
+    need = max(6, min(limit, 12))
+    if playable < need and pending:
+        deadline = time.monotonic() + max(0.1, hard - soft)
+        while pending and playable < need:
+            left = deadline - time.monotonic()
+            if left <= 0:
+                break
+            done2, pending = await asyncio.wait(
+                pending, timeout=min(0.25, left),
+                return_when=asyncio.FIRST_COMPLETED,
+            )
+            if done2:
+                _take(done2)
+                playable = sum(1 for t in collected if t.get("playable", True))
+    for task in pending:
+        task.cancel()
+    if not collected:
+        return []
+    return _merge_organism(collected, query, limit)
+
+
+def _tracks_by_ids_sync(keys: list[str], rows: list[dict] | None = None) -> list[dict]:
+    """Ключи 'provider:id' -> свежие треки (сгруппировано по провайдерам)."""
+    hints: dict[str, dict] = {}
+    for row in rows or []:
+        key = row.get("track_id")
+        if key:
+            hints[str(key)] = row
+    grouped: dict[str, list[str]] = {}
+    for key in keys:
+        provider, native = _split_key(key)
+        grouped.setdefault(provider, []).append(native)
+    found: list[dict] = []
+    for provider_name, native_ids in grouped.items():
+        provider = PROVIDERS.get(provider_name)
+        if provider is None:
+            continue
+        get_for_row = getattr(provider, "get_track_for_row", None)
+        try:
+            if get_for_row is not None:
+                for native in native_ids:
+                    hint = hints.get(f"{provider_name}:{native}")
+                    track = get_for_row(native, hint) if hint else provider.get_track(native)
+                    if track:
+                        found.append(track)
+            else:
+                found.extend(provider.get_tracks(native_ids))
+        except Exception as e:
+            log.info("%s get_tracks failed: %s", provider_name, e)
+    by_key = {track_key(t): t for t in found}
+    return [by_key[key] for key in keys if key in by_key]
+
+
+def _direct_link_sync(track: dict) -> str | None:
+    """Прямая mp3-ссылка для инлайн-результата (Telegram качает сам)."""
+    if str(track.get("ext") or "mp3").lower() != "mp3":
+        return None
+    key = track_key(track)
+    if not key:
+        return None
+    cached = LINK_CACHE.get(key)
+    if cached and time.time() - cached[1] < LINK_CACHE_TTL:
+        return cached[0]
+    link = track.get("download_url") or track.get("stream_url")
+    provider = PROVIDERS.get(track.get("provider") or "audius")
+    if not link and provider is not None:
+        link = provider.resolve_stream(track)
+    if link:
+        _cache_put(LINK_CACHE, key, link, LINK_CACHE_TTL)
+    return link
+
+
+def _looks_like_audio(data: bytes) -> bool:
+    return data.startswith((b"ID3", b"\xff\xfb", b"\xff\xf3", b"\xff\xf2", b"\xff\xf1"))
+
+
+def _http_download(url: str, dst: Path, headers: dict | None = None,
+                   proxies: dict | None = None) -> None:
+    req_headers = {"User-Agent": "ymusic_bot/2.0"}
+    if headers:
+        req_headers.update(headers)
+    with requests.get(
+        url,
+        stream=True,
+        timeout=60,
+        allow_redirects=True,
+        headers=req_headers,
+        proxies=proxies,
+    ) as resp:
+        resp.raise_for_status()
+        ctype = (resp.headers.get("Content-Type") or "").lower()
+        first = b""
+        with dst.open("wb") as fh:
+            for chunk in resp.iter_content(chunk_size=256 * 1024):
+                if not chunk:
+                    continue
+                if not first:
+                    first = chunk
+                    if ctype and not any(x in ctype for x in ("audio", "octet-stream", "mpeg", "ogg", "flac", "wav")):
+                        if not _looks_like_audio(first):
+                            raise ProviderError(f"неожиданный Content-Type: {ctype}")
+                fh.write(chunk)
+        if not first:
+            raise ProviderError("пустой ответ от CDN")
+
+
+def _ffmpeg_to_mp3(src: str | Path, dst: Path, user_agent: str | None = None) -> None:
+    """Конвертирует m4a/mp4/HLS в mp3 (JioSaavn, SoundCloud, VK m3u8)."""
+    if shutil.which("ffmpeg") is None:
+        raise ProviderError("ffmpeg не установлен — не могу конвертировать аудио")
+    cmd = ["ffmpeg", "-y", "-loglevel", "error"]
+    if user_agent:
+        cmd += ["-user_agent", user_agent]
+    cmd += ["-i", str(src), "-vn", "-c:a", "libmp3lame", "-b:a", "192k", str(dst)]
+    subprocess.run(cmd, check=True, timeout=180, stdout=subprocess.DEVNULL, stderr=subprocess.PIPE)
+
+
+def _ensure_mp3(path: Path) -> None:
+    """Если скачался не MP3 (например m4a-превью), перекодируем на месте."""
+    try:
+        head = path.open("rb").read(12)
+    except OSError:
+        return
+    if _looks_like_audio(head):
+        return
+    tmp = path.with_suffix(".src")
+    path.replace(tmp)
+    try:
+        _ffmpeg_to_mp3(tmp, path)
+    finally:
+        tmp.unlink(missing_ok=True)
+
+
+_FAST_ALT_CACHE: dict[str, tuple[dict | None, float]] = {}
+_FAST_ALT_TTL = 30 * 60
+
+
+def _fast_alt_sync(track: dict) -> dict | None:
+    """Быстрый MP3-дубль из Dydki для треков, которые иначе долго качаются/конвертируются."""
+    provider = str(track.get("provider") or "")
+    if provider == "dydki" or provider not in {"youtube", "kuwo", "jiosaavn"}:
+        return None
+    if os.getenv("FAST_DOWNLOAD_ALT", "1") in ("0", "false", "no", ""):
+        return None
+    client = PROVIDERS.get("dydki")
+    if client is None:
+        return None
+    title = str(track.get("title") or "").strip()
+    artist = artists_of(track)
+    if not title:
+        return None
+    key = f"{_norm_text(artist)}|{_norm_text(title)}"
+    cached = _FAST_ALT_CACHE.get(key)
+    if cached and time.time() - cached[1] < _FAST_ALT_TTL:
+        return cached[0]
+    row = {
+        "title": title,
+        "artist": artist,
+        "duration_ms": int(track.get("duration_ms") or 0),
+    }
+    try:
+        alt = client.get_track_for_row("", row)
+    except Exception as e:
+        log.info("fast alt search failed: %s", e)
+        alt = None
+    if alt:
+        want = int(track.get("duration_ms") or 0)
+        got = int(alt.get("duration_ms") or 0)
+        if want and got and abs(want - got) > 20000:
+            alt = None
+    _FAST_ALT_CACHE[key] = (alt, time.time())
+    if alt:
+        log.info("fast alt: %s -> dydki %s", title[:60], alt.get("id"))
+    return alt
+
+
+# Пусто = дефолтный выбор yt-dlp (самый надёжный). Список — доп. попытки.
+_YTDLP_CLIENTS = tuple(
+    c.strip() for c in os.getenv("YTDLP_CLIENTS", "").split(",") if c.strip()
+) or ("",)
+
+
+def _ytdlp_download_client(url: str, dst: Path, client: str) -> None:
+    if shutil.which(YTDLP_BIN) is None:
+        raise ProviderError("yt-dlp не установлен")
+    dst.parent.mkdir(parents=True, exist_ok=True)
+    tmpdir = Path(tempfile.mkdtemp(prefix=".ytdl_", dir=str(dst.parent)))
+    try:
+        outtmpl = str(tmpdir / "audio.%(ext)s")
+        cmd = [
+            YTDLP_BIN, "--no-warnings", "--no-playlist", "--force-overwrites", "--no-part",
+            "--force-ipv4", "--concurrent-fragments", "8",
+            "--retries", "3", "--fragment-retries", "3",
+        ]
+        if client:
+            cmd += ["--extractor-args", f"youtube:player_client={client}"]
+        cmd += [
+            "-f", "251/140/bestaudio",
+            "-x", "--audio-format", "mp3", "--audio-quality", "192K",
+            "-o", outtmpl, url,
+        ]
+        subprocess.run(
+            cmd, check=True, timeout=300,
+            stdout=subprocess.DEVNULL, stderr=subprocess.PIPE,
+        )
+        produced = sorted(tmpdir.glob("audio.*"))
+        if not produced:
+            raise ProviderError("yt-dlp: файл не создан")
+        src = produced[0]
+        if src.stat().st_size <= 1024:
+            raise ProviderError("yt-dlp: пустой файл")
+        os.replace(src, dst)
+    finally:
+        shutil.rmtree(tmpdir, ignore_errors=True)
+
+
+def _ytdlp_download(url: str, dst: Path) -> None:
+    """Скачивает трек с YouTube, перебирая player_client, атомарно кладёт в кэш."""
+    if shutil.which(YTDLP_BIN) is None:
+        raise ProviderError("yt-dlp не установлен")
+    try:
+        dst.unlink(missing_ok=True)
+    except OSError:
+        pass
+    last_err: Exception | None = None
+    for client in _YTDLP_CLIENTS:
+        try:
+            _ytdlp_download_client(url, dst, client)
+            if dst.exists() and dst.stat().st_size > 1024:
+                log.info(
+                    "yt-dlp: скачано через client=%s (%s байт)", client, dst.stat().st_size,
+                )
+                return
+        except Exception as e:
+            last_err = e
+            log.info("yt-dlp client=%s не сработал: %s", client, e)
+    raise ProviderError(f"yt-dlp: не удалось скачать ({last_err})")
+
+
+def _download_sync(track: dict, dst: Path, refresh: bool = False) -> None:
+    url = None if refresh else (track.get("download_url") or track.get("stream_url"))
+    if not url:
+        provider = PROVIDERS.get(track.get("provider") or "audius")
+        if provider is not None:
+            url = provider.resolve_stream(track)
+    if not url:
+        raise MusicError("нет ссылки на поток")
+    alt = _fast_alt_sync(track)
+    if alt is not None:
+        try:
+            _download_sync(alt, dst, refresh=False)
+            return
+        except Exception as e:
+            log.info("fast alt download failed: %s", e)
+    if track.get("provider") == "youtube":
+        _ytdlp_download(url, dst)
+        return
+    is_vk = track.get("provider") == "vk"
+    ext = str(track.get("ext") or "").lower()
+    if ext in ("m3u8", "hls") or ".m3u8" in url.split("?", 1)[0].lower():
+        _ffmpeg_to_mp3(url, dst, VK_USER_AGENT if is_vk else None)
+        return
+    headers = {"User-Agent": VK_USER_AGENT} if is_vk else None
+    proxies = None
+    if track.get("provider") == "yandex":
+        client = PROVIDERS.get("yandex")
+        proxy = getattr(client, "download_proxy", lambda: None)()
+        if proxy:
+            proxies = {"http": proxy, "https": proxy}
+    if track.get("provider") == "ccmixter":
+        headers = {
+            "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 Chrome/124 Safari/537.36",
+            "Referer": "https://ccmixter.org/",
+        }
+    elif track.get("provider") == "commons":
+        headers = {
+            "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 Chrome/124 Safari/537.36",
+            "Referer": "https://commons.wikimedia.org/",
+        }
+    _http_download(url, dst, headers, proxies)
+    _ensure_mp3(dst)
+
+
+def _to_jpeg(data: bytes) -> bytes | None:
+    """Telegram и ID3 ждут JPEG; webp (FreeToUse) конвертируем через Pillow."""
+    if len(data) < 12 or data[:4] != b"RIFF" or data[8:12] != b"WEBP":
+        return data
+    try:
+        from PIL import Image
+    except Exception:
+        log.info("Pillow не установлен — webp-обложка пропущена")
+        return None
+    try:
+        with Image.open(io.BytesIO(data)) as im:
+            im = im.convert("RGB")
+            im.thumbnail((320, 320))
+            out = io.BytesIO()
+            im.save(out, format="JPEG", quality=88)
+            return out.getvalue()
+    except Exception as e:
+        log.info("webp->jpeg failed: %s", e)
+        return None
+
+
+def _cover_sync(track: dict, size: str = "480x480", timeout: float = 20) -> bytes | None:
+    url = cover_url(track, size)
+    if not url:
+        return None
+    proxies = None
+    if track.get("provider") == "yandex":
+        client = PROVIDERS.get("yandex")
+        proxy = getattr(client, "download_proxy", lambda: None)()
+        if proxy:
+            proxies = {"http": proxy, "https": proxy}
+    resp = requests.get(url, timeout=timeout, headers={"User-Agent": "ymusic_bot/2.0"}, proxies=proxies)
+    resp.raise_for_status()
+    return _to_jpeg(resp.content)
+
+
+async def download_track(track: dict, dst: Path) -> None:
+    """Скачиваем MP3. Ссылка могла истечь — резолвим заново и пробуем ещё раз."""
+    try:
+        await asyncio.to_thread(_download_sync, track, dst)
+        if dst.exists() and dst.stat().st_size > 1024:
+            return
+    except Exception as e:
+        log.info("download failed for %s: %s", track.get("key") or track.get("id"), e)
+    await asyncio.to_thread(_download_sync, track, dst, True)
+    if not (dst.exists() and dst.stat().st_size > 1024):
+        raise RuntimeError("не удалось скачать трек")
+
+
+async def get_thumbnail(track: dict, dst: Path) -> Path | None:
+    try:
+        data = await asyncio.to_thread(_cover_sync, track, "480x480")
+        if data and len(data) <= 200 * 1024:
+            dst.write_bytes(data)
+            return dst
+    except Exception as e:
+        log.info("cover failed: %s", e)
+    return None
+
+
+async def fetch_track_obj(row: dict) -> dict | None:
+    """Строка БД -> свежие данные трека у его провайдера."""
+    key = str(row.get("track_id") or "")
+    if not key:
+        return None
+    provider_name, native_id = _split_key(key)
+    provider = PROVIDERS.get(provider_name)
+    if provider is None:
+        return None
+    get_for_row = getattr(provider, "get_track_for_row", None)
+    if get_for_row is not None:
+        return await asyncio.to_thread(get_for_row, native_id, row)
+    return await asyncio.to_thread(provider.get_track, native_id)
+
+
+async def send_track_audio(bot: Bot, chat_id: int, row: dict, track=None, reply_to: int | None = None) -> bool:
+    """Отправка MP3 по строке БД: мгновенно по file_id либо скачиванием.
+    Возвращает True при успехе. track — готовый dict трека (если есть)."""
+    # row может прийти урезанным (гарантируем поля из track, если он есть)
+    if track is not None:
+        row.setdefault("title", track.get("title") or "?")
+        row.setdefault("artist", artists_of(track))
+        row.setdefault("duration_ms", track.get("duration_ms") or 0)
+    dur = human_duration(row.get("duration_ms") or 0)
+
+    # 1) Мгновенная отправка закэшированным file_id
+    if row.get("file_id"):
+        try:
+            await bot.send_audio(
+                chat_id=chat_id,
+                audio=row["file_id"],
+                title=row.get("title") or "?",
+                performer=row.get("artist") or "?",
+                duration=(row.get("duration_ms") or 0) // 1000,
+                caption=audio_caption(row.get("title") or "?", row.get("artist") or "?", dur, row["id"]),
+                reply_to_message_id=reply_to,
+            )
+            return True
+        except Exception as e:
+            log.info("file_id отправка не прошла (%s), качаю заново", e)
+
+    # 2) Скачиваем и отправляем файлом
+    if track is None:
+        track = await fetch_track_obj(row)
+    if track is None:
+        return False
+
+    tmpdir = Path(tempfile.mkdtemp(prefix="ym_"))
+    name = safe_name(f"{row.get('artist') or '?'} - {row.get('title') or '?'}")
+    audio_path = tmpdir / f"{name}.mp3"
+    thumb_path = tmpdir / "cover.jpg"
+    try:
+        await download_track(track, audio_path)
+        if audio_path.stat().st_size > BOT_API_MAX:
+            log.warning("трек id=%s больше 50 МБ", row["id"])
+            return False
+        thumb = await get_thumbnail(track, thumb_path)
+        msg = await bot.send_audio(
+            chat_id=chat_id,
+            audio=FSInputFile(audio_path, filename=f"{name}.mp3"),
+            thumbnail=FSInputFile(thumb) if thumb else None,
+            title=row.get("title") or "?",
+            performer=row.get("artist") or "?",
+            duration=(row.get("duration_ms") or 0) // 1000,
+            caption=audio_caption(row.get("title") or "?", row.get("artist") or "?", dur, row["id"]),
+            reply_to_message_id=reply_to,
+        )
+        # Кэшируем file_id — в инлайне этот трек будет отдаваться мгновенно
+        if msg and msg.audio and msg.audio.file_id:
+            set_file_id(row["id"], msg.audio.file_id)
+        return True
+    finally:
+        import shutil
+
+        shutil.rmtree(tmpdir, ignore_errors=True)
+
+
+# ====================== MINI APP ======================
+# HTTP-часть живёт в том же процессе, что и polling: отдельный сервис не нужен.
+# Nginx отдаёт её по https://airis-cm.ru/music/ (префикс /music/ срезается).
+
+DOWNLOAD_META: dict[str, dict] = {}
+DOWNLOADS_IN_FLIGHT: set[str] = set()
+_RATE: dict[tuple[str, str], deque] = {}
+
+_TOKEN_RE = re.compile(r"^[A-Za-z0-9_-]{20,80}$")
+
+
+def _client_ip(request: web.Request) -> str:
+    forwarded = (request.headers.get("X-Forwarded-For") or "").split(",")[0].strip()
+    return request.headers.get("X-Real-IP") or forwarded or request.remote or "?"
+
+
+def _rate_limited(request: web.Request, bucket: str, limit: int, window: float = 60.0) -> bool:
+    now = time.monotonic()
+    key = (bucket, _client_ip(request))
+    hits = _RATE.get(key)
+    if hits is None:
+        hits = deque()
+        _RATE[key] = hits
+    while hits and now - hits[0] >= window:
+        hits.popleft()
+    if len(hits) >= limit:
+        return True
+    hits.append(now)
+    if len(_RATE) > 2048:
+        for k, values in list(_RATE.items()):
+            while values and now - values[0] >= window:
+                values.popleft()
+            if not values:
+                _RATE.pop(k, None)
+    return False
+
+
+def _json_error(message: str, status: int = 400) -> web.Response:
+    return web.json_response({"error": message}, status=status)
+
+
+def _secure_delete(path: Path, passes: int = 1) -> None:
+    """Перезаписать файл случайными байтами и удалить (без корзины и следов)."""
+    try:
+        if not path.exists() or not path.is_file():
+            return
+        size = path.stat().st_size
+        with path.open("r+b", buffering=0) as fh:
+            for _ in range(passes):
+                fh.seek(0)
+                left = size
+                while left > 0:
+                    chunk = min(1024 * 1024, left)
+                    fh.write(os.urandom(chunk))
+                    left -= chunk
+                fh.flush()
+                try:
+                    os.fsync(fh.fileno())
+                except OSError:
+                    pass
+        path.unlink(missing_ok=True)
+    except FileNotFoundError:
+        pass
+    except Exception as e:
+        log.info("secure_delete failed for %s: %s", path, e)
+        try:
+            path.unlink(missing_ok=True)
+        except Exception:
+            pass
+
+
+def _cover_mime(data: bytes) -> str:
+    if data.startswith(b"\xff\xd8\xff"):
+        return "image/jpeg"
+    if data.startswith(b"\x89PNG\r\n\x1a\n"):
+        return "image/png"
+    if data.startswith(b"RIFF") and data[8:12] == b"WEBP":
+        return "image/webp"
+    return "image/jpeg"
+
+
+_TRANSLIT = str.maketrans({
+    "А": "A", "Б": "B", "В": "V", "Г": "G", "Д": "D", "Е": "E", "Ё": "E",
+    "Ж": "Zh", "З": "Z", "И": "I", "Й": "Y", "К": "K", "Л": "L", "М": "M",
+    "Н": "N", "О": "O", "П": "P", "Р": "R", "С": "S", "Т": "T", "У": "U",
+    "Ф": "F", "Х": "Kh", "Ц": "Ts", "Ч": "Ch", "Ш": "Sh", "Щ": "Shch",
+    "Ъ": "", "Ы": "Y", "Ь": "", "Э": "E", "Ю": "Yu", "Я": "Ya",
+    "а": "a", "б": "b", "в": "v", "г": "g", "д": "d", "е": "e", "ё": "e",
+    "ж": "zh", "з": "z", "и": "i", "й": "y", "к": "k", "л": "l", "м": "m",
+    "н": "n", "о": "o", "п": "p", "р": "r", "с": "s", "т": "t", "у": "u",
+    "ф": "f", "х": "kh", "ц": "ts", "ч": "ch", "ш": "sh", "щ": "shch",
+    "ъ": "", "ы": "y", "ь": "", "э": "e", "ю": "yu", "я": "ya",
+})
+
+
+def _ascii_filename(name: str) -> str:
+    value = re.sub(r"[^A-Za-z0-9._ -]+", "_", name.translate(_TRANSLIT)).strip(" ._")
+    value = re.sub(r"\s+", " ", value).strip()
+    if not value:
+        value = "track"
+    if not value.lower().endswith(".mp3"):
+        value += ".mp3"
+    return value[:180]
+
+
+def _display_title(row: dict, track: dict | None) -> str:
+    title = (row.get("title") or (track or {}).get("title") or "?").strip()
+    return title or "?"
+
+
+def _download_filename(row: dict, track: dict) -> str:
+    artist = row.get("artist") or artists_of(track)
+    return safe_name(f"{artist} - {_display_title(row, track)}") + ".mp3"
+
+
+def tag_mp3(path: Path, row: dict, track: dict) -> None:
+    """Вшить в MP3 название, артиста, жанр, год и обложку (ID3v2.3)."""
+    from mutagen.id3 import APIC, ID3, TALB, TCON, TDRC, TIT2, TPE1, TPE2
+
+    title = _display_title(row, track)
+    artist = row.get("artist") or artists_of(track)
+
+    tags = ID3()
+    tags.add(TIT2(encoding=3, text=title))
+    tags.add(TPE1(encoding=3, text=artist))
+    tags.add(TPE2(encoding=3, text=artist))
+    if track.get("album"):
+        tags.add(TALB(encoding=3, text=str(track["album"])))
+    if track.get("genre"):
+        tags.add(TCON(encoding=3, text=str(track["genre"])))
+    if track.get("year"):
+        tags.add(TDRC(encoding=3, text=str(track["year"])))
+
+    try:
+        cover = _cover_sync(track, "640x640", timeout=6)
+    except Exception as e:
+        log.info("cover for tags failed: %s", e)
+        cover = None
+    if cover and len(cover) <= 4 * 1024 * 1024:
+        tags.add(APIC(encoding=3, mime=_cover_mime(cover), type=3, desc="Cover", data=cover))
+
+    tags.save(str(path), v2_version=3, padding=lambda info: 2048)
+
+
+# ====================== WEBAPP AUTH ======================
+
+def _session_key() -> bytes:
+    material = WEBAPP_SESSION_SECRET or BOT_TOKEN
+    if not material:
+        material = "ymusic-local-auth-disabled"
+    return hashlib.sha256(("ymusic-session:" + material).encode()).digest()
+
+
+def _b64e(raw: bytes) -> str:
+    return base64.urlsafe_b64encode(raw).decode().rstrip("=")
+
+
+def _b64d(text: str) -> bytes:
+    return base64.urlsafe_b64decode(text + "=" * ((4 - len(text) % 4) % 4))
+
+
+def _normalize_tg_user(data: dict) -> dict | None:
+    try:
+        uid = int(data.get("id"))
+    except (TypeError, ValueError):
+        return None
+    if uid <= 0:
+        return None
+    photo = str(data.get("photo_url") or "").strip()
+    if photo and not photo.startswith("https://"):
+        photo = ""
+    return {
+        "id": uid,
+        "first_name": str(data.get("first_name") or "").strip()[:128],
+        "last_name": str(data.get("last_name") or "").strip()[:128],
+        "username": str(data.get("username") or "").strip().lstrip("@")[:64],
+        "photo_url": photo,
+        "auth_date": int(data.get("auth_date") or 0),
+    }
+
+
+def _verify_webapp_init_data(raw: str) -> dict | None:
+    if not BOT_TOKEN or not raw or len(raw) > 8192:
+        return None
+    try:
+        pairs = parse_qsl(raw, keep_blank_values=True, strict_parsing=False)
+    except Exception:
+        return None
+    data = dict(pairs)
+    received = str(data.pop("hash", "") or "").lower()
+    if not received:
+        return None
+    check_string = "\n".join(f"{k}={v}" for k, v in sorted(data.items()))
+    secret = hmac.new(b"WebAppData", BOT_TOKEN.encode(), hashlib.sha256).digest()
+    expected = hmac.new(secret, check_string.encode(), hashlib.sha256).hexdigest()
+    if not hmac.compare_digest(expected, received):
+        return None
+    try:
+        auth_date = int(data.get("auth_date") or 0)
+    except (TypeError, ValueError):
+        return None
+    if auth_date <= 0 or abs(time.time() - auth_date) > 7 * 24 * 60 * 60:
+        return None
+    try:
+        user = json.loads(data.get("user") or "{}")
+    except Exception:
+        return None
+    if not isinstance(user, dict):
+        return None
+    return _normalize_tg_user({**user, "auth_date": auth_date})
+
+
+def _make_session_cookie(user: dict) -> str:
+    payload = dict(user)
+    payload["exp"] = int(time.time()) + WEBAPP_SESSION_TTL
+    raw = json.dumps(payload, ensure_ascii=False, separators=(",", ":")).encode()
+    sig = hmac.new(_session_key(), raw, hashlib.sha256).digest()
+    return _b64e(raw) + "." + _b64e(sig)
+
+
+def _session_user(request: web.Request) -> dict | None:
+    raw = request.cookies.get(WEBAPP_SESSION_COOKIE) or ""
+    if not raw or raw.count(".") != 1:
+        return None
+    body, sig = raw.split(".", 1)
+    try:
+        payload = _b64d(body)
+        signature = _b64d(sig)
+    except Exception:
+        return None
+    expected = hmac.new(_session_key(), payload, hashlib.sha256).digest()
+    if not hmac.compare_digest(expected, signature):
+        return None
+    try:
+        data = json.loads(payload.decode())
+    except Exception:
+        return None
+    if not isinstance(data, dict) or int(data.get("exp") or 0) < time.time():
+        return None
+    data.pop("exp", None)
+    return data
+
+
+def _auth_json(user: dict, request: web.Request) -> web.Response:
+    response = web.json_response({"ok": True, "user": user})
+    secure = request.url.scheme == "https" or request.headers.get("X-Forwarded-Proto", "").lower() == "https"
+    response.set_cookie(
+        WEBAPP_SESSION_COOKIE,
+        _make_session_cookie(user),
+        max_age=WEBAPP_SESSION_TTL,
+        httponly=True,
+        samesite="Lax",
+        secure=secure,
+        path="/",
+    )
+    return response
+
+
+def _telegram_api(method: str, params: dict | None = None):
+    if not BOT_TOKEN:
+        return None
+    try:
+        response = requests.get(
+            f"https://api.telegram.org/bot{BOT_TOKEN}/{method}",
+            params=params or {},
+            timeout=(6, 20),
+        )
+        payload = response.json()
+    except Exception as exc:
+        log.info("Telegram API %s failed: %s", method, exc)
+        return None
+    if not isinstance(payload, dict) or not payload.get("ok"):
+        return None
+    return payload.get("result")
+
+
+def _fetch_telegram_avatar(user_id: int) -> tuple[bytes, str] | None:
+    now = time.time()
+    cached = WEB_AVATAR_CACHE.get(int(user_id))
+    if cached and now - cached[2] < WEB_AVATAR_TTL:
+        return cached[0], cached[1]
+    photos = _telegram_api("getUserProfilePhotos", {
+        "user_id": int(user_id),
+        "offset": 0,
+        "limit": 1,
+    })
+    groups = (photos or {}).get("photos") or []
+    if not groups:
+        return None
+    sizes = groups[0] if isinstance(groups[0], list) else []
+    if not sizes:
+        return None
+    file_id = str((sizes[-1] or {}).get("file_id") or "")
+    if not file_id:
+        return None
+    info = _telegram_api("getFile", {"file_id": file_id}) or {}
+    file_path = str(info.get("file_path") or "")
+    if not file_path:
+        return None
+    try:
+        response = requests.get(
+            f"https://api.telegram.org/file/bot{BOT_TOKEN}/{file_path}",
+            timeout=(6, 20),
+        )
+        response.raise_for_status()
+        body = response.content
+        content_type = response.headers.get("Content-Type") or "image/jpeg"
+    except Exception as exc:
+        log.info("Telegram avatar download failed: %s", exc)
+        return None
+    if not body or len(body) > 5 * 1024 * 1024:
+        return None
+    WEB_AVATAR_CACHE[int(user_id)] = (body, content_type, now)
+    return body, content_type
+
+
+async def web_profile_avatar(request: web.Request) -> web.Response:
+    user = _session_user(request)
+    if user is None:
+        return _json_error("Войдите через Telegram, чтобы открыть профиль.", 401)
+    try:
+        user_id = int(user.get("id"))
+    except (TypeError, ValueError):
+        return web.Response(status=404, text="Not found")
+    avatar = await asyncio.to_thread(_fetch_telegram_avatar, user_id)
+    if not avatar:
+        return web.Response(status=404, text="Not found")
+    return web.Response(
+        body=avatar[0],
+        content_type=avatar[1],
+        headers={
+            "Cache-Control": "private, max-age=21600",
+            "X-Robots-Tag": "noindex, nofollow, noarchive",
+        },
+    )
+
+
+async def web_auth_session(request: web.Request) -> web.Response:
+    user = _session_user(request)
+    return web.json_response({"authenticated": bool(user), "user": user})
+
+
+async def web_auth_webapp(request: web.Request) -> web.Response:
+    if _rate_limited(request, "auth", 20):
+        return _json_error("Слишком много попыток входа.", 429)
+    if not BOT_TOKEN:
+        return _json_error("Авторизация временно недоступна.", 503)
+    try:
+        body = await request.json()
+    except Exception:
+        return _json_error("Некорректные данные входа.", 400)
+    raw = str((body or {}).get("initData") or "")
+    user = _verify_webapp_init_data(raw)
+    if not user:
+        return _json_error("Не удалось подтвердить вход через Telegram.", 401)
+    log.info("Mini App: вход через initData, user=%s @%s", user["id"], user.get("username") or "-")
+    return _auth_json(user, request)
+
+
+async def web_auth_logout(request: web.Request) -> web.Response:
+    response = web.json_response({"ok": True})
+    response.del_cookie(WEBAPP_SESSION_COOKIE, path="/")
+    return response
+
+
+def _cleanup_login_codes() -> None:
+    now = time.time()
+    for code, entry in list(WEB_LOGIN_CODES.items()):
+        if now - float(entry.get("ts") or 0) > WEB_LOGIN_CODE_TTL:
+            WEB_LOGIN_CODES.pop(code, None)
+
+
+async def web_auth_start(request: web.Request) -> web.Response:
+    if _rate_limited(request, "authstart", 12):
+        return _json_error("Слишком много попыток входа.", 429)
+    _cleanup_login_codes()
+    username = (BOT_USERNAME or "").lstrip("@")
+    if not username:
+        return _json_error("Telegram-бот ещё запускается.", 503)
+    code = secrets.token_urlsafe(18)
+    WEB_LOGIN_CODES[code] = {"ts": time.time(), "user": None}
+    return web.json_response({
+        "code": code,
+        "url": f"https://t.me/{username}?start=login_{code}",
+        "expires_in": WEB_LOGIN_CODE_TTL,
+    })
+
+
+async def web_auth_poll(request: web.Request) -> web.Response:
+    if _rate_limited(request, "authpoll", 90):
+        return _json_error("Слишком много запросов.", 429)
+    code = (request.query.get("code") or "").strip()
+    if not code or len(code) > 80:
+        return _json_error("Неверный код входа.", 400)
+    _cleanup_login_codes()
+    entry = WEB_LOGIN_CODES.get(code)
+    if not entry:
+        return _json_error("Ссылка для входа устарела.", 404)
+    user = entry.get("user")
+    if not user:
+        return web.json_response({"pending": True}, status=202)
+    WEB_LOGIN_CODES.pop(code, None)
+    log.info("Mini App: вход через Telegram deep-link, user=%s @%s", user["id"], user.get("username") or "-")
+    return _auth_json(user, request)
+
+
+def _web_track(track: dict, row: dict) -> dict:
+    return {
+        "id": row["id"],
+        "title": row.get("title") or track.get("title") or "?",
+        "version": track.get("version"),
+        "artist": row.get("artist") or artists_of(track),
+        "album": track.get("album"),
+        "duration_ms": row.get("duration_ms") or 0,
+        "duration": human_duration(row.get("duration_ms") or 0),
+        "cover": cover_url(track, "480x480"),
+        "provider": track.get("provider"),
+        "src": track.get("provider"),
+        "genre": track.get("genre"),
+        "isrc": track.get("isrc"),
+    }
+
+
+async def web_search(request: web.Request) -> web.Response:
+    if _session_user(request) is None:
+        return _json_error("Войдите через Telegram, чтобы открыть MP3ier.", 401)
+    if _rate_limited(request, "search", 40):
+        return _json_error("Слишком много запросов. Подождите минуту.", 429)
+    if not PROVIDERS:
+        return _json_error("Сервис ещё поднимается. Попробуйте через минуту.", 503)
+
+    query = (request.query.get("q") or "").strip()[:140]
+    if not query:
+        return _json_error("Введите название трека или исполнителя.", 400)
+
+    cached = _cache_get(WEB_SEARCH_CACHE, query.lower(), SEARCH_CACHE_TTL)
+    if cached is not None:
+        return web.json_response(cached)
+
+    try:
+        tracks = await search_all(query, WEB_RESULTS_LIMIT)
+    except AudiusAuthError:
+        return _json_error("Ключ Audius API недействителен.", 502)
+    except Exception:
+        log.exception("web search failed")
+        return _json_error("Не удалось выполнить поиск. Попробуйте ещё раз.", 502)
+
+    if tracks:
+        rows = ensure_tracks(tracks)
+        payload = {
+            "query": query,
+            "results": [_web_track(t, r) for t, r in zip(tracks, rows)],
+            "misspell": None,
+            "total": len(tracks),
+        }
+    else:
+        payload = {"query": query, "results": [], "misspell": None, "total": 0}
+
+    _cache_put(WEB_SEARCH_CACHE, query.lower(), payload, SEARCH_CACHE_TTL)
+    return web.json_response(payload)
+
+
+async def web_wave(request: web.Request) -> web.Response:
+    session = _session_user(request)
+    if session is None:
+        return _json_error("Войдите через Telegram, чтобы слушать музыку.", 401)
+    if _rate_limited(request, "wave", 20):
+        return _json_error("Слишком много запросов. Подождите минуту.", 429)
+    try:
+        user_id = int(session.get("id"))
+    except (TypeError, ValueError):
+        return _json_error("Не удалось определить пользователя.", 401)
+    cache_key = f"wave:{user_id}"
+    cached = _cache_get(WEB_WAVE_CACHE, cache_key, 90)
+    if cached is not None:
+        return web.json_response(cached)
+    if not PROVIDERS.get("yandex"):
+        return _json_error("Сервис ещё поднимается. Попробуйте через минуту.", 503)
+    if not await asyncio.to_thread(_wave_available, user_id):
+        return web.json_response({"results": [], "total": 0, "available": False})
+    try:
+        tracks = await asyncio.to_thread(_user_wave, user_id, 10)
+    except Exception:
+        log.exception("web wave failed")
+        return _json_error("Не удалось включить волну. Попробуйте ещё раз.", 502)
+    if not tracks:
+        return web.json_response({"results": [], "total": 0, "available": True})
+    rows = ensure_tracks(tracks)
+    payload = {
+        "results": [_web_track(t, r) for t, r in zip(tracks, rows)],
+        "total": len(tracks),
+        "available": True,
+    }
+    _cache_put(WEB_WAVE_CACHE, cache_key, payload, 90)
+    return web.json_response(payload)
+
+
+async def web_suggest(request: web.Request) -> web.Response:
+    if _session_user(request) is None:
+        return _json_error("Войдите через Telegram, чтобы искать музыку.", 401)
+    if _rate_limited(request, "suggest", 90):
+        return web.json_response({"suggestions": []})
+    query = (request.query.get("q") or "").strip()[:80]
+    if len(query) < 2:
+        return web.json_response({"suggestions": []})
+    cache_key = query.lower()
+    cached = _cache_get(WEB_SUGGEST_CACHE, cache_key, 120)
+    if cached is not None:
+        return web.json_response(cached)
+    client = PROVIDERS.get("yandex")
+    suggest = getattr(client, "suggest", None)
+    items: list[str] = []
+    if suggest is not None:
+        try:
+            items = await asyncio.wait_for(
+                asyncio.to_thread(suggest, query, 8), timeout=8,
+            )
+        except Exception as exc:
+            log.info("web suggest failed: %s", exc)
+    payload = {"suggestions": [str(x)[:120] for x in items if x][:8]}
+    _cache_put(WEB_SUGGEST_CACHE, cache_key, payload, 120)
+    return web.json_response(payload)
+
+
+def _clean_lyrics(text: str) -> str:
+    text = html.unescape(str(text or ""))
+    text = re.sub(r"<[^>]+>", "\n", text)
+    text = re.sub(r"^\[[a-zA-Z]+:[^\]]*\]\s*$", "", text, flags=re.MULTILINE)
+    text = re.sub(r"\[\d{1,2}:\d{2}(?:[.:]\d{1,3})?\]", "", text)
+    text = text.replace("\r\n", "\n").replace("\r", "\n")
+    lines = [line.strip() for line in text.split("\n")]
+    cleaned: list[str] = []
+    for line in lines:
+        if not line and (not cleaned or not cleaned[-1]):
+            continue
+        cleaned.append(line)
+    return "\n".join(cleaned).strip()
+
+
+def _lyrics_lrclib_get(artist: str, title: str) -> str:
+    response = requests.get(
+        "https://lrclib.net/api/get",
+        params={"artist_name": artist, "track_name": title},
+        timeout=7,
+        headers={"User-Agent": "MP3ier/1.0", "Accept": "application/json"},
+    )
+    if response.status_code == 404:
+        return ""
+    response.raise_for_status()
+    data = response.json() or {}
+    return _clean_lyrics(data.get("plainLyrics") or data.get("syncedLyrics") or "")
+
+
+def _lyrics_lrclib_search(artist: str, title: str) -> str:
+    response = requests.get(
+        "https://lrclib.net/api/search",
+        params={"artist_name": artist, "track_name": title},
+        timeout=8,
+        headers={"User-Agent": "MP3ier/1.0", "Accept": "application/json"},
+    )
+    response.raise_for_status()
+    items = response.json() or []
+    if not isinstance(items, list):
+        return ""
+    for item in items[:8]:
+        text = _clean_lyrics((item or {}).get("plainLyrics") or (item or {}).get("syncedLyrics") or "")
+        if text:
+            return text
+    return ""
+
+
+def _lyrics_ovh(artist: str, title: str) -> str:
+    response = requests.get(
+        f"https://api.lyrics.ovh/v1/{quote(artist, safe='')}/{quote(title, safe='')}",
+        timeout=7,
+        headers={"User-Agent": "MP3ier/1.0", "Accept": "application/json"},
+    )
+    if response.status_code == 404:
+        return ""
+    response.raise_for_status()
+    return _clean_lyrics(str((response.json() or {}).get("lyrics") or ""))
+
+
+def _lyrics_chartlyrics(artist: str, title: str) -> str:
+    response = requests.get(
+        "http://api.chartlyrics.com/apiv1.asmx/SearchLyricDirect",
+        params={"artist": artist, "song": title},
+        timeout=7,
+        headers={"User-Agent": "MP3ier/1.0", "Accept": "application/xml"},
+    )
+    response.raise_for_status()
+    root = ET.fromstring(response.text)
+    text = root.findtext(".//{*}Lyric") or root.findtext(".//Lyric") or ""
+    return _clean_lyrics(text)
+
+
+def _lyrics_lyrist(artist: str, title: str) -> str:
+    response = requests.get(
+        f"https://lyrist.vercel.app/api/{quote(artist, safe='')}/{quote(title, safe='')}",
+        timeout=7,
+        headers={"User-Agent": "MP3ier/1.0", "Accept": "application/json"},
+    )
+    if response.status_code == 404:
+        return ""
+    response.raise_for_status()
+    data = response.json() or {}
+    return _clean_lyrics(data.get("lyrics") or data.get("plainLyrics") or "")
+
+
+def _fetch_lyrics(artist: str, title: str) -> tuple[str, str]:
+    artist = (artist or "").strip()
+    title = (title or "").strip()
+    if not artist or not title:
+        return "", ""
+    clean = re.sub(r"\s*[\(\[].*?[\)\]]", "", title).strip()
+    short_artist = re.split(r"\s*(?:,|&|\bfeat\.?\b|\bft\.?\b)\s*", artist, maxsplit=1)[0].strip()
+    candidates: list[tuple[str, str]] = [(artist, title)]
+    if clean and clean != title:
+        candidates.append((artist, clean))
+    if short_artist and short_artist != artist:
+        candidates.append((short_artist, clean or title))
+    providers = (
+        ("LRCLIB", _lyrics_lrclib_get),
+        ("lyrics.ovh", _lyrics_ovh),
+        ("LRCLIB search", _lyrics_lrclib_search),
+        ("ChartLyrics", _lyrics_chartlyrics),
+        ("Lyrist", _lyrics_lyrist),
+    )
+    for _artist, song in candidates[:3]:
+        pool = ThreadPoolExecutor(max_workers=len(providers), thread_name_prefix="lyrics")
+        futures = {
+            pool.submit(func, artist, song): provider_name
+            for provider_name, func in providers
+        }
+        try:
+            for future in as_completed(futures, timeout=12):
+                provider_name = futures[future]
+                try:
+                    text = future.result()
+                except Exception as exc:
+                    log.info("Lyrics %s failed for %s - %s: %s", provider_name, artist, song, str(exc)[:120])
+                    continue
+                if text:
+                    for pending in futures:
+                        pending.cancel()
+                    return text, provider_name
+        except Exception as exc:
+            log.info("Lyrics parallel lookup failed for %s - %s: %s", artist, song, str(exc)[:120])
+        finally:
+            pool.shutdown(wait=False, cancel_futures=True)
+    return "", ""
+
+
+async def web_lyrics(request: web.Request) -> web.Response:
+    if _session_user(request) is None:
+        return _json_error("Войдите через Telegram, чтобы открыть MP3ier.", 401)
+    if _rate_limited(request, "lyrics", 30):
+        return _json_error("Слишком много запросов. Подождите минуту.", 429)
+    artist = (request.query.get("artist") or "").strip()[:120]
+    title = (request.query.get("title") or "").strip()[:160]
+    if not artist or not title:
+        return _json_error("Не указан трек.", 400)
+    cache_key = f"{artist.lower()}|{title.lower()}"
+    cached = _cache_get(WEB_LYRICS_CACHE, cache_key, 86400)
+    if cached is not None:
+        return web.json_response(cached)
+    try:
+        lyrics, source = await asyncio.to_thread(_fetch_lyrics, artist, title)
+    except Exception:
+        log.exception("lyrics lookup failed")
+        return _json_error("Не удалось загрузить текст песни.", 502)
+    if not lyrics:
+        return _json_error("Текст песни не найден.", 404)
+    payload = {"lyrics": lyrics, "source": source or "multi"}
+    _cache_put(WEB_LYRICS_CACHE, cache_key, payload, 86400)
+    return web.json_response(payload)
+
+
+def _jloads(value, default):
+    try:
+        return json.loads(value) if value else default
+    except Exception:
+        return default
+
+
+def _mp3ier_defaults():
+    return {"id": 0, "name": "", "username": "", "avatar": "", "seconds": 0, "likes": [], "playlists": [], "history": []}
+
+
+def _get_mp3ier_user(user_id: int) -> dict | None:
+    with _db_lock, db() as conn:
+        row = conn.execute(
+            "SELECT id, name, username, avatar, seconds, likes, playlists, history FROM mp3ier_users WHERE id=?",
+            (user_id,),
+        ).fetchone()
+    if not row:
+        return None
+    return {
+        "id": row[0],
+        "name": row[1] or "",
+        "username": row[2] or "",
+        "avatar": row[3] or "",
+        "seconds": row[4] or 0,
+        "likes": _jloads(row[5], []),
+        "playlists": _jloads(row[6], []),
+        "history": _jloads(row[7], []),
+    }
+
+
+def _save_mp3ier_user(user_id, name, username, avatar, seconds, likes, playlists, history):
+    now = int(time.time())
+    with _db_lock, db() as conn:
+        conn.execute(
+            """INSERT INTO mp3ier_users (id,name,username,avatar,seconds,likes,playlists,history,updated)
+               VALUES (?,?,?,?,?,?,?,?,?)
+               ON CONFLICT(id) DO UPDATE SET
+               name=excluded.name, username=excluded.username, avatar=excluded.avatar,
+               seconds=excluded.seconds, likes=excluded.likes, playlists=excluded.playlists,
+               history=excluded.history, updated=excluded.updated""",
+            (
+                user_id, name, username, avatar, seconds,
+                json.dumps(likes, ensure_ascii=False),
+                json.dumps(playlists, ensure_ascii=False),
+                json.dumps(history, ensure_ascii=False), now,
+            ),
+        )
+
+
+async def web_config(request: web.Request) -> web.Response:
+    username = (BOT_USERNAME or "").lstrip("@")
+    session = _session_user(request)
+    wave_available = False
+    if session is not None:
+        try:
+            wave_available = await asyncio.to_thread(
+                _wave_available, int(session.get("id")),
+            )
+        except (TypeError, ValueError):
+            wave_available = False
+    return web.json_response({
+        "app_name": "MP3ier",
+        "bot_username": username,
+        "bot_url": f"https://t.me/{username}" if username else "",
+        "wave_available": wave_available,
+    })
+
+
+async def web_yt_health(request: web.Request) -> web.Response:
+    """Статус YouTube-прокси и активных источников (без авторизации)."""
+    ytdlp = shutil.which(YTDLP_BIN)
+    version = ""
+    if ytdlp:
+        try:
+            proc = await asyncio.to_thread(
+                subprocess.run, [YTDLP_BIN, "--version"],
+                capture_output=True, text=True, timeout=10,
+            )
+            version = (proc.stdout or "").strip()
+        except Exception:
+            version = ""
+    return web.json_response({
+        "ok": bool(ytdlp),
+        "ytdlp": version or YTDLP_BIN,
+        "providers": sorted(PROVIDERS),
+        "clients": list(_YTDLP_CLIENTS),
+    })
+
+
+def _mp3ier_track_shape(row) -> dict:
+    return {
+        "id": row[0],
+        "title": row[1] or "?",
+        "artist": row[2] or "",
+        "cover": "",
+        "dur": int(row[3] or 0),
+    }
+
+
+async def web_me(request: web.Request) -> web.Response:
+    session = _session_user(request)
+    if session is None:
+        return _json_error("Войдите через Telegram, чтобы открыть MP3ier.", 401)
+    try:
+        user_id = int(session.get("id"))
+    except (TypeError, ValueError):
+        return _json_error("Неверная сессия.", 401)
+    name = str(session.get("first_name") or session.get("username") or user_id)
+    username = str(session.get("username") or "")
+    avatar = str(session.get("photo_url") or "")
+    user = _get_mp3ier_user(user_id)
+    if not user:
+        user = _mp3ier_defaults()
+        user.update({"id": user_id, "name": name, "username": username, "avatar": avatar})
+        _save_mp3ier_user(user_id, name, username, avatar, 0, [], [], [])
+    return web.json_response(user)
+
+
+async def web_trending(request: web.Request) -> web.Response:
+    if _rate_limited(request, "trending", 30):
+        return _json_error("Слишком много запросов. Подождите минуту.", 429)
+    with _db_lock, db() as conn:
+        rows = conn.execute(
+            "SELECT id, title, artist, duration_ms FROM audius_tracks ORDER BY hits DESC LIMIT 20"
+        ).fetchall()
+    return web.json_response([_mp3ier_track_shape(r) for r in rows])
+
+
+async def web_like(request: web.Request) -> web.Response:
+    session = _session_user(request)
+    if session is None:
+        return _json_error("Войдите через Telegram.", 401)
+    try:
+        user_id = int(session.get("id"))
+    except (TypeError, ValueError):
+        return _json_error("Неверная сессия.", 401)
+    try:
+        body = await request.json()
+    except Exception:
+        return _json_error("Некорректные данные.", 400)
+    track = body.get("track") or {}
+    tid = track.get("id")
+    if tid is None:
+        return _json_error("Некорректный трек.", 400)
+    user = _get_mp3ier_user(user_id) or _mp3ier_defaults()
+    user["id"] = user_id
+    user["name"] = str(session.get("first_name") or session.get("username") or user_id)
+    user["username"] = str(session.get("username") or "")
+    user["avatar"] = str(session.get("photo_url") or "")
+    likes = user["likes"]
+    found = next((i for i, x in enumerate(likes) if x.get("id") == tid), None)
+    if found is None:
+        likes.insert(0, track)
+        liked = True
+    else:
+        likes.pop(found)
+        liked = False
+    user["likes"] = likes
+    _save_mp3ier_user(user_id, user["name"], user["username"], user["avatar"], user["seconds"], likes, user["playlists"], user["history"])
+    return web.json_response({"liked": liked})
+
+
+async def web_listen(request: web.Request) -> web.Response:
+    session = _session_user(request)
+    if session is None:
+        return _json_error("Войдите через Telegram.", 401)
+    try:
+        user_id = int(session.get("id"))
+    except (TypeError, ValueError):
+        return _json_error("Неверная сессия.", 401)
+    try:
+        body = await request.json()
+    except Exception:
+        return _json_error("Некорректные данные.", 400)
+    seconds = max(0, min(120, int(body.get("seconds") or 0)))
+    track = body.get("track")
+    user = _get_mp3ier_user(user_id) or _mp3ier_defaults()
+    user["id"] = user_id
+    user["name"] = str(session.get("first_name") or session.get("username") or user_id)
+    user["username"] = str(session.get("username") or "")
+    user["avatar"] = str(session.get("photo_url") or "")
+    user["seconds"] = int(user["seconds"] or 0) + seconds
+    if track:
+        history = [t for t in (user["history"] or []) if t.get("id") != track.get("id")]
+        history.insert(0, track)
+        user["history"] = history[:30]
+    _save_mp3ier_user(user_id, user["name"], user["username"], user["avatar"], user["seconds"], user["likes"], user["playlists"], user["history"])
+    return web.json_response({"seconds": user["seconds"]})
+
+
+async def web_leaderboard(request: web.Request) -> web.Response:
+    if _rate_limited(request, "leaderboard", 30):
+        return _json_error("Слишком много запросов. Подождите минуту.", 429)
+    with _db_lock, db() as conn:
+        rows = conn.execute(
+            "SELECT id, name, avatar, seconds FROM mp3ier_users"
+            " WHERE seconds > 0 ORDER BY seconds DESC, updated DESC, id ASC LIMIT 50"
+        ).fetchall()
+    out = []
+    for r in rows:
+        out.append({
+            "id": r[0],
+            "name": r[1] or "",
+            "avatar": r[2] or "",
+            "seconds": int(r[3] or 0),
+        })
+    return web.json_response(out)
+
+
+async def web_playlists(request: web.Request) -> web.Response:
+    session = _session_user(request)
+    if session is None:
+        return _json_error("Войдите через Telegram.", 401)
+    try:
+        user_id = int(session.get("id"))
+    except (TypeError, ValueError):
+        return _json_error("Неверная сессия.", 401)
+    try:
+        body = await request.json()
+    except Exception:
+        return _json_error("Некорректные данные.", 400)
+    name = str(body.get("name") or "Плейлист").strip()[:50] or "Плейлист"
+    user = _get_mp3ier_user(user_id) or _mp3ier_defaults()
+    user["id"] = user_id
+    user["name"] = str(session.get("first_name") or session.get("username") or user_id)
+    user["username"] = str(session.get("username") or "")
+    user["avatar"] = str(session.get("photo_url") or "")
+    playlist = {"id": secrets.token_urlsafe(8), "name": name, "tracks": []}
+    user["playlists"].append(playlist)
+    _save_mp3ier_user(user_id, user["name"], user["username"], user["avatar"], user["seconds"], user["likes"], user["playlists"], user["history"])
+    return web.json_response(playlist)
+
+
+async def web_playlists_add(request: web.Request) -> web.Response:
+    session = _session_user(request)
+    if session is None:
+        return _json_error("Войдите через Telegram.", 401)
+    try:
+        user_id = int(session.get("id"))
+    except (TypeError, ValueError):
+        return _json_error("Неверная сессия.", 401)
+    try:
+        body = await request.json()
+    except Exception:
+        return _json_error("Некорректные данные.", 400)
+    pid = body.get("playlist")
+    track = body.get("track") or {}
+    if not pid:
+        return _json_error("Плейлист не указан.", 400)
+    user = _get_mp3ier_user(user_id) or _mp3ier_defaults()
+    user["id"] = user_id
+    for p in user["playlists"]:
+        if p.get("id") == pid:
+            if not any(t.get("id") == track.get("id") for t in p["tracks"]):
+                p["tracks"].append(track)
+            _save_mp3ier_user(user_id, user["name"], user["username"], user["avatar"], user["seconds"], user["likes"], user["playlists"], user["history"])
+            return web.json_response(p)
+    return _json_error("Плейлист не найден.", 404)
+
+
+async def web_prepare(request: web.Request) -> web.Response:
+    if _session_user(request) is None:
+        return _json_error("Войдите через Telegram, чтобы слушать музыку.", 401)
+    if _rate_limited(request, "prepare", 8):
+        return _json_error("Слишком много скачиваний. Подождите минуту.", 429)
+    if not PROVIDERS:
+        return _json_error("Сервис ещё поднимается. Попробуйте через минуту.", 503)
+
+    try:
+        body = await request.json()
+        row_id = int(body.get("id"))
+    except Exception:
+        return _json_error("Некорректный трек.", 400)
+
+    row = track_row_by_id(row_id)
+    if row is None:
+        return _json_error("Трек не найден в базе.", 404)
+
+    token = secrets.token_urlsafe(24)
+    path = DOWNLOAD_DIR / f"{token}.mp3"
+    prepared = False
+    try:
+        track = await fetch_track_obj(row)
+        if track is None:
+            return _json_error("Трек недоступен.", 404)
+        await download_track(track, path)
+        if not path.exists() or path.stat().st_size <= 1024:
+            raise RuntimeError("пустой файл")
+        await asyncio.to_thread(tag_mp3, path, row, track)
+        filename = _download_filename(row, track)
+        try:
+            os.chmod(path, 0o600)
+        except OSError:
+            pass
+        DOWNLOAD_META[token] = {
+            "filename": filename,
+            "title": _display_title(row, track),
+            "artist": row.get("artist") or artists_of(track),
+            "ts": time.time(),
+        }
+        log.info("Mini App: подготовлен %s (%s байт)", filename, path.stat().st_size)
+        prepared = True
+        return web.json_response({
+            "token": token,
+            "url": f"api/file/{token}",
+            "filename": filename,
+            "expires_in": DOWNLOAD_TTL,
+        })
+    except asyncio.CancelledError:
+        DOWNLOAD_META.pop(token, None)
+        _secure_delete(path)
+        raise
+    except Exception:
+        log.exception("web prepare failed (track id=%s)", row_id)
+        DOWNLOAD_META.pop(token, None)
+        return _json_error("Не удалось скачать трек. Попробуйте другой.", 502)
+    finally:
+        if not prepared:
+            _secure_delete(path)
+
+
+def _read_range(path: Path, offset: int, size: int) -> bytes:
+    with path.open("rb") as fh:
+        fh.seek(offset)
+        return fh.read(size)
+
+
+async def _stream_youtube_growing(request, track, row_id, cache_path):
+    """Отдаёт YouTube-звук по мере скачивания (webm/m4a), кэшируя файл на диск."""
+    key = str(track.get("track_id") or track.get("key") or "")
+    video_id = _split_key(key)[1]
+    if not video_id:
+        raise RuntimeError("нет video id")
+    m4a_path = STREAM_CACHE_DIR / f"{row_id}.m4a"
+    webm_path = STREAM_CACHE_DIR / f"{row_id}.webm"
+    STREAM_CACHE_DIR.mkdir(parents=True, exist_ok=True)
+    tmpdir = Path(tempfile.mkdtemp(prefix=".ytgrow_", dir=str(STREAM_CACHE_DIR)))
+    outtmpl = str(tmpdir / "a.%(ext)s")
+    cmd = [
+        YTDLP_BIN, "--no-warnings", "--no-playlist", "--force-overwrites",
+        "--force-ipv4", "--concurrent-fragments", "8",
+        "-f", "bestaudio[ext=webm]/bestaudio",
+        "-o", outtmpl, f"https://www.youtube.com/watch?v={video_id}",
+    ]
+    proc = await asyncio.create_subprocess_exec(
+        *cmd, stdout=asyncio.subprocess.DEVNULL, stderr=asyncio.subprocess.DEVNULL,
+    )
+    final_path: Path | None = None
+    part: Path | None = None
+    try:
+        # Ждём первые байты, чтобы определить контейнер.
+        for _ in range(200):
+            files = list(tmpdir.glob("a.*"))
+            if files and files[0].stat().st_size >= 4096:
+                part = files[0]
+                break
+            if proc.returncode is not None:
+                break
+            await asyncio.sleep(0.2)
+        if part is None:
+            raise RuntimeError("yt-dlp не начал писать")
+        head = await asyncio.to_thread(_read_range, part, 0, 16)
+        is_mp4 = b"ftyp" in head
+        ctype = "audio/mp4" if is_mp4 else "audio/webm"
+        final_path = m4a_path if is_mp4 else webm_path
+        log.info("Mini App: stream id=%s youtube (growing %s)", row_id, ctype)
+        response = web.StreamResponse(status=200, headers={
+            "Content-Type": ctype,
+            "Cache-Control": "private, max-age=3600",
+            "X-Content-Type-Options": "nosniff",
+        })
+        await response.prepare(request)
+        sent = 0
+        idle = 0.0
+        try:
+            while True:
+                size = part.stat().st_size if part.exists() else 0
+                if size > sent:
+                    data = await asyncio.to_thread(_read_range, part, sent, size - sent)
+                    if data:
+                        await response.write(data)
+                        sent += len(data)
+                    idle = 0.0
+                if proc.returncode is not None:
+                    size = part.stat().st_size if part.exists() else 0
+                    if size > sent:
+                        data = await asyncio.to_thread(_read_range, part, sent, size - sent)
+                        if data:
+                            await response.write(data)
+                    break
+                await asyncio.sleep(0.2)
+                idle += 0.2
+                if idle > 45:
+                    raise RuntimeError("поток завис")
+            await response.write_eof()
+        except asyncio.CancelledError:
+            raise
+        except Exception:
+            log.exception("youtube growing write failed (id=%s)", row_id)
+        return response
+    finally:
+        if proc.returncode is None:
+            try:
+                proc.kill()
+            except ProcessLookupError:
+                pass
+            await proc.wait()
+        try:
+            if final_path is not None and proc.returncode == 0:
+                files = [f for f in tmpdir.glob("a.*") if not f.name.endswith(".part")]
+                if not files:
+                    files = list(tmpdir.glob("a.*"))
+                src = files[0] if files else None
+                if src is not None and src.exists() and src.stat().st_size > 1024:
+                    os.replace(src, final_path)
+        except OSError:
+            pass
+        shutil.rmtree(tmpdir, ignore_errors=True)
+
+
+async def web_stream(request: web.Request) -> web.StreamResponse:
+    session = _session_user(request)
+    if session is None:
+        return _json_error("Войдите через Telegram, чтобы слушать музыку.", 401)
+    try:
+        row_id = int(request.match_info.get("id", ""))
+    except (TypeError, ValueError):
+        return web.Response(status=404, text="Not found")
+    row = track_row_by_id(row_id)
+    if row is None:
+        return web.Response(status=404, text="Not found")
+
+    cache_path = STREAM_CACHE_DIR / f"{row_id}.mp3"
+    try:
+        if cache_path.is_file() and cache_path.stat().st_size > 1024:
+            return web.FileResponse(cache_path, headers={
+                "Content-Type": "audio/mpeg",
+                "Accept-Ranges": "bytes",
+                "Cache-Control": "private, max-age=86400",
+                "X-Content-Type-Options": "nosniff",
+            })
+    except OSError:
+        pass
+
+    try:
+        provider, _ = _split_key(str(row.get("track_id") or ""))
+        track = await fetch_track_obj(row)
+        if track is None:
+            return web.Response(status=404, text="Not found")
+        provider = str(track.get("provider") or provider)
+        client = PROVIDERS.get(provider)
+        url = str(track.get("download_url") or track.get("stream_url") or "")
+        if provider == "youtube":
+            # YouTube: стримим через yt-dlp без конвертации (m4a/webm), кэшируем файл.
+            m4a_path = STREAM_CACHE_DIR / f"{row_id}.m4a"
+            webm_path = STREAM_CACHE_DIR / f"{row_id}.webm"
+            for cached_path, cached_type in ((m4a_path, "audio/mp4"), (webm_path, "audio/webm")):
+                try:
+                    if cached_path.is_file() and cached_path.stat().st_size > 1024:
+                        return web.FileResponse(cached_path, headers={
+                            "Content-Type": cached_type,
+                            "Accept-Ranges": "bytes",
+                            "Cache-Control": "private, max-age=86400",
+                            "X-Content-Type-Options": "nosniff",
+                        })
+                except OSError:
+                    pass
+            try:
+                return await _stream_youtube_growing(request, track, row_id, cache_path)
+            except asyncio.CancelledError:
+                raise
+            except Exception:
+                log.exception("youtube growing stream failed (id=%s), fallback", row_id)
+            try:
+                await download_track(track, cache_path)
+            except Exception:
+                log.exception("youtube prepare failed (id=%s)", row_id)
+                return web.Response(status=404, text="Not found")
+            if not (cache_path.is_file() and cache_path.stat().st_size > 1024):
+                return web.Response(status=404, text="Not found")
+            try:
+                await asyncio.to_thread(_record_listen, int(session.get("id")), track)
+            except (TypeError, ValueError):
+                pass
+            return web.FileResponse(cache_path, headers={
+                "Content-Type": "audio/mpeg",
+                "Accept-Ranges": "bytes",
+                "Cache-Control": "private, max-age=86400",
+                "X-Content-Type-Options": "nosniff",
+            })
+        elif not url.startswith("https://"):
+            resolve = getattr(client, "resolve_stream", None)
+            if resolve is not None:
+                url = await asyncio.to_thread(resolve, track) or ""
+        if not url.startswith("https://"):
+            return web.Response(status=404, text="Not found")
+        range_header = request.headers.get("Range") or ""
+        full_request = not range_header or range_header.strip() == "bytes=0-"
+        if full_request:
+            try:
+                await asyncio.to_thread(
+                    _record_listen, int(session.get("id")), track,
+                )
+            except (TypeError, ValueError):
+                pass
+        client = PROVIDERS.get(provider)
+        open_audio = getattr(client, "open_audio", None)
+        if open_audio is None:
+            log.info("Mini App: stream id=%s provider=%s (redirect)", row_id, provider)
+            return web.HTTPFound(url, headers={"Cache-Control": "no-store"})
+        upstream = await asyncio.to_thread(open_audio, url, request.headers.get("Range"))
+        log.info("Mini App: stream id=%s provider=%s (proxy)", row_id, provider)
+        ctype = (upstream.headers.get("Content-Type") or "").lower()
+        if "audio" not in ctype:
+            ctype = "audio/mpeg"
+        cacheable = full_request
+        headers = {
+            "Content-Type": ctype,
+            "Accept-Ranges": "bytes",
+            "Cache-Control": "private, max-age=86400" if cacheable else "private, max-age=3600",
+            "X-Content-Type-Options": "nosniff",
+        }
+        for name in ("Content-Length", "Content-Range"):
+            value = upstream.headers.get(name)
+            if value:
+                headers[name] = value
+
+        temp_path: Path | None = None
+        temp_file = None
+        if cacheable and not cache_path.exists():
+            try:
+                STREAM_CACHE_DIR.mkdir(parents=True, exist_ok=True)
+                temp_file = tempfile.NamedTemporaryFile(
+                    prefix=f"{row_id}.", suffix=".part",
+                    dir=STREAM_CACHE_DIR, delete=False,
+                )
+                temp_path = Path(temp_file.name)
+            except OSError:
+                temp_file = None
+                temp_path = None
+
+        response = web.StreamResponse(status=upstream.status_code, headers=headers)
+        try:
+            await response.prepare(request)
+            for chunk in upstream.iter_content(256 * 1024):
+                if not chunk:
+                    continue
+                if temp_file is not None:
+                    temp_file.write(chunk)
+                await response.write(chunk)
+            await response.write_eof()
+            if temp_file is not None:
+                temp_file.close()
+                temp_file = None
+                if temp_path is not None and temp_path.stat().st_size > 1024:
+                    os.replace(temp_path, cache_path)
+                    temp_path = None
+        except (ConnectionResetError, BrokenPipeError):
+            pass
+        finally:
+            upstream.close()
+            if temp_file is not None:
+                temp_file.close()
+            if temp_path is not None:
+                _secure_delete(temp_path)
+        return response
+    except asyncio.CancelledError:
+        raise
+    except Exception:
+        log.exception("web stream failed (track id=%s)", row_id)
+        return web.Response(status=404, text="Not found")
+
+def _parse_range(header: str, size: int) -> tuple[int, int] | None:
+    if not header or not header.startswith("bytes="):
+        return None
+    spec = header[6:].split(",", 1)[0].strip()
+    if "-" not in spec:
+        return None
+    left, right = spec.split("-", 1)
+    try:
+        if left == "":
+            suffix = int(right)
+            if suffix <= 0:
+                return None
+            start = max(0, size - suffix)
+            end = size - 1
+        else:
+            start = int(left)
+            end = int(right) if right else size - 1
+    except ValueError:
+        return None
+    if start < 0 or start >= size or start > end:
+        return None
+    return start, min(end, size - 1)
+
+
+def _public_file_url(request: web.Request, token: str) -> str:
+    if WEBAPP_URL:
+        return WEBAPP_URL.rstrip("/") + f"/api/pub/{token}"
+    scheme = request.headers.get("X-Forwarded-Proto") or request.scheme
+    host = request.headers.get("X-Forwarded-Host") or request.host
+    prefix = (request.headers.get("X-Forwarded-Prefix") or "").rstrip("/")
+    return f"{scheme}://{host}{prefix}/api/pub/{token}"
+
+
+async def web_share(request: web.Request) -> web.Response:
+    """Готовит трек и отдаёт его в Telegram:
+    WebApp.shareMessage (savePreparedInlineMessage) либо сообщением от бота."""
+    session = _session_user(request)
+    if session is None:
+        return _json_error("Войдите через Telegram.", 401)
+    if _rate_limited(request, "share", 6):
+        return _json_error("Слишком часто. Подождите минуту.", 429)
+    if not PROVIDERS:
+        return _json_error("Сервис ещё поднимается. Попробуйте через минуту.", 503)
+    try:
+        body = await request.json()
+        row_id = int(body.get("id"))
+        direct_send = bool(body.get("direct"))
+    except Exception:
+        return _json_error("Некорректный трек.", 400)
+    try:
+        user_id = int(session.get("id"))
+    except (TypeError, ValueError):
+        return _json_error("Неверная сессия.", 401)
+    row = track_row_by_id(row_id)
+    if row is None:
+        return _json_error("Трек не найден.", 404)
+    track = await fetch_track_obj(row)
+    if track is None:
+        return _json_error("Трек недоступен.", 404)
+
+    token = secrets.token_urlsafe(24)
+    path = DOWNLOAD_DIR / f"{token}.mp3"
+    try:
+        await download_track(track, path)
+        if not path.exists() or path.stat().st_size <= 1024:
+            raise RuntimeError("пустой файл")
+        await asyncio.to_thread(tag_mp3, path, row, track)
+        filename = _download_filename(row, track)
+        title = _display_title(row, track)
+        artist = row.get("artist") or artists_of(track)
+        duration = int((row.get("duration_ms") or track.get("duration_ms") or 0) // 1000)
+        DOWNLOAD_META[token] = {
+            "filename": filename, "title": title, "artist": artist, "ts": time.time(),
+        }
+        try:
+            os.chmod(path, 0o600)
+        except OSError:
+            pass
+
+        bot = _BOT
+        # 1) Нативный шаринг через Telegram WebApp.shareMessage.
+        if bot is not None and not direct_send:
+            pub_url = _public_file_url(request, token)
+            if pub_url:
+                try:
+                    from aiogram.types import InlineQueryResultAudio
+                    prepared = await bot.save_prepared_inline_message(
+                        user_id=user_id,
+                        result=InlineQueryResultAudio(
+                            id=token[:64],
+                            audio_url=pub_url,
+                            title=(title or "?")[:64],
+                            performer=(artist or "?")[:64],
+                            audio_duration=duration or None,
+                        ),
+                        allow_user_chats=True,
+                        allow_group_chats=True,
+                        allow_channel_chats=True,
+                    )
+                    return web.json_response({"mode": "share", "share_id": prepared.id})
+                except Exception as e:
+                    log.warning("shareMessage подготовка не удалась: %s", e)
+
+        # 2) Фолбэк — бот отправляет аудио как обычное сообщение в чат.
+        if bot is not None:
+            try:
+                thumb_path = DOWNLOAD_DIR / f"{token}.jpg"
+                thumb = await get_thumbnail(track, thumb_path)
+                msg = await bot.send_audio(
+                    chat_id=user_id,
+                    audio=FSInputFile(path, filename=filename),
+                    thumbnail=FSInputFile(thumb) if thumb else None,
+                    title=title or "?",
+                    performer=artist or "?",
+                    duration=duration or 0,
+                    caption=audio_caption(
+                        title or "?", artist or "?",
+                        human_duration(row.get("duration_ms") or 0), row["id"],
+                    ),
+                )
+                if msg and msg.audio and msg.audio.file_id:
+                    set_file_id(row["id"], msg.audio.file_id)
+                return web.json_response({"mode": "message"})
+            except Exception as e:
+                log.warning("share send_audio не удалось: %s", e)
+
+        # 3) Последний резерв — прямая ссылка на скачивание.
+        return web.json_response({
+            "mode": "download", "url": f"api/file/{token}", "filename": filename,
+        })
+    except asyncio.CancelledError:
+        DOWNLOAD_META.pop(token, None)
+        _secure_delete(path)
+        raise
+    except Exception:
+        log.exception("web share failed (track id=%s)", row_id)
+        DOWNLOAD_META.pop(token, None)
+        _secure_delete(path)
+        return _json_error("Не удалось подготовить трек. Попробуйте другой.", 502)
+
+
+async def web_pub_file(request: web.Request) -> web.StreamResponse:
+    """Публичная выдача подготовленного файла для Telegram (по токену, без удаления)."""
+    token = request.match_info.get("token", "")
+    if not _TOKEN_RE.fullmatch(token):
+        return web.Response(status=404, text="Not found")
+    path = DOWNLOAD_DIR / f"{token}.mp3"
+    if not path.is_file():
+        return web.Response(status=404, text="Not found")
+    size = path.stat().st_size
+    meta = DOWNLOAD_META.get(token) or {}
+    filename = meta.get("filename") or "track.mp3"
+    ascii_name = _ascii_filename(filename)
+    start, end, status = 0, size - 1, 200
+    range_header = request.headers.get("Range")
+    if range_header:
+        parsed = _parse_range(range_header, size)
+        if parsed is None:
+            return web.Response(status=416, headers={"Content-Range": f"bytes */{size}"})
+        start, end = parsed
+        status = 206
+    headers = {
+        "Content-Type": "audio/mpeg",
+        "Content-Disposition": f"inline; filename=\"{ascii_name}\"",
+        "Content-Length": str(end - start + 1),
+        "Accept-Ranges": "bytes",
+        "Cache-Control": "private, max-age=300",
+        "X-Content-Type-Options": "nosniff",
+    }
+    if status == 206:
+        headers["Content-Range"] = f"bytes {start}-{end}/{size}"
+    DOWNLOADS_IN_FLIGHT.add(token)
+    response = web.StreamResponse(status=status, headers=headers)
+    try:
+        await response.prepare(request)
+        with path.open("rb") as fh:
+            fh.seek(start)
+            left = end - start + 1
+            while left > 0:
+                chunk = fh.read(min(256 * 1024, left))
+                if not chunk:
+                    break
+                await response.write(chunk)
+                left -= len(chunk)
+        await response.write_eof()
+    except asyncio.CancelledError:
+        raise
+    except (ConnectionResetError, BrokenPipeError):
+        pass
+    finally:
+        DOWNLOADS_IN_FLIGHT.discard(token)
+    return response
+
+
+async def web_file(request: web.Request) -> web.StreamResponse:
+    token = request.match_info.get("token", "")
+    if not _TOKEN_RE.fullmatch(token):
+        return web.Response(status=404, text="Файл удалён")
+    path = DOWNLOAD_DIR / f"{token}.mp3"
+    if not path.is_file():
+        return web.Response(status=404, text="Файл удалён")
+    if token in DOWNLOADS_IN_FLIGHT:
+        return web.Response(status=409, text="Файл уже загружается")
+
+    size = path.stat().st_size
+    meta = DOWNLOAD_META.get(token) or {}
+    filename = meta.get("filename") or "track.mp3"
+    ascii_name = _ascii_filename(filename)
+
+    start, end, status = 0, size - 1, 200
+    range_header = request.headers.get("Range")
+    if range_header:
+        parsed = _parse_range(range_header, size)
+        if parsed is None:
+            return web.Response(status=416, headers={"Content-Range": f"bytes */{size}"})
+        start, end = parsed
+        status = 206
+
+    headers = {
+        "Content-Type": "audio/mpeg",
+        "Content-Disposition": f"attachment; filename=\"{ascii_name}\"; filename*=UTF-8''{quote(filename)}",
+        "Content-Length": str(end - start + 1),
+        "Accept-Ranges": "bytes",
+        "Cache-Control": "private, no-store, max-age=0, must-revalidate",
+        "X-Content-Type-Options": "nosniff",
+    }
+    if status == 206:
+        headers["Content-Range"] = f"bytes {start}-{end}/{size}"
+
+    DOWNLOADS_IN_FLIGHT.add(token)
+    response = web.StreamResponse(status=status, headers=headers)
+    try:
+        await response.prepare(request)
+        with path.open("rb") as fh:
+            fh.seek(start)
+            left = end - start + 1
+            while left > 0:
+                chunk = fh.read(min(256 * 1024, left))
+                if not chunk:
+                    break
+                await response.write(chunk)
+                left -= len(chunk)
+        await response.write_eof()
+    except asyncio.CancelledError:
+        raise
+    except (ConnectionResetError, BrokenPipeError):
+        pass
+    finally:
+        DOWNLOADS_IN_FLIGHT.discard(token)
+        DOWNLOAD_META.pop(token, None)
+        _secure_delete(path)
+    return response
+
+
+async def web_file_status(request: web.Request) -> web.Response:
+    token = request.match_info.get("token", "")
+    if not _TOKEN_RE.fullmatch(token):
+        return web.json_response({"exists": False}, status=404)
+    return web.json_response({"exists": (DOWNLOAD_DIR / f"{token}.mp3").is_file()})
+
+
+async def web_file_cancel(request: web.Request) -> web.Response:
+    token = request.match_info.get("token", "")
+    if not _TOKEN_RE.fullmatch(token) or token in DOWNLOADS_IN_FLIGHT:
+        return _json_error("Файл уже удалён или загружается.", 409)
+    path = DOWNLOAD_DIR / f"{token}.mp3"
+    _secure_delete(path)
+    DOWNLOAD_META.pop(token, None)
+    return web.json_response({"ok": True})
+
+
+async def _security_headers(request: web.Request, response: web.StreamResponse) -> None:
+    response.headers.setdefault("X-Content-Type-Options", "nosniff")
+    response.headers.setdefault("Referrer-Policy", "no-referrer")
+    response.headers.setdefault("X-Robots-Tag", "noindex, nofollow, noarchive")
+
+
+async def web_index(request: web.Request) -> web.StreamResponse:
+    return web.FileResponse(
+        WEBAPP_DIR / "index.html",
+        headers={
+            "Cache-Control": "no-cache, no-store, must-revalidate",
+            "X-Robots-Tag": "noindex, nofollow, noarchive",
+        },
+    )
+
+
+_ASSET_CONTENT_TYPES = {
+    ".css": "text/css; charset=utf-8",
+    ".js": "application/javascript; charset=utf-8",
+    ".json": "application/json; charset=utf-8",
+    ".webmanifest": "application/manifest+json; charset=utf-8",
+    ".svg": "image/svg+xml",
+    ".webp": "image/webp",
+    ".png": "image/png",
+    ".jpg": "image/jpeg",
+    ".jpeg": "image/jpeg",
+    ".gif": "image/gif",
+    ".ico": "image/x-icon",
+    ".ttf": "font/ttf",
+}
+
+
+def _static_asset_response(request: web.Request, path: Path) -> web.StreamResponse:
+    headers = {
+        "Cache-Control": "public, max-age=86400",
+        "X-Robots-Tag": "noindex, nofollow, noarchive",
+    }
+    content_type = _ASSET_CONTENT_TYPES.get(path.suffix.lower())
+    if content_type:
+        headers["Content-Type"] = content_type
+    gz_path = path.with_name(path.name + ".gz")
+    accepts_gzip = "gzip" in request.headers.get("Accept-Encoding", "").lower()
+    if accepts_gzip and gz_path.is_file():
+        try:
+            if gz_path.stat().st_mtime >= path.stat().st_mtime:
+                headers["Content-Encoding"] = "gzip"
+                headers["Vary"] = "Accept-Encoding"
+                return web.FileResponse(gz_path, headers=headers)
+        except OSError:
+            pass
+    return web.FileResponse(path, headers=headers)
+
+
+def _asset_handler(name: str):
+    async def handler(request: web.Request) -> web.StreamResponse:
+        path = WEBAPP_DIR / name
+        if not path.is_file():
+            return web.Response(status=404, text="Not found")
+        return _static_asset_response(request, path)
+    return handler
+
+
+_FONT_FILES = {
+    "roboto-flex-cyrillic-ext.woff2",
+    "roboto-flex-cyrillic.woff2",
+    "roboto-flex-latin-ext.woff2",
+    "roboto-flex-latin.woff2",
+}
+
+
+async def web_asset(request: web.Request) -> web.StreamResponse:
+    name = request.match_info.get("name", "")
+    if not name or "/" in name or "\\" in name:
+        return web.Response(status=404, text="Not found")
+    path = WEBAPP_DIR / "assets" / name
+    if not path.is_file():
+        return web.Response(status=404, text="Not found")
+    return _static_asset_response(request, path)
+
+
+def _web_subdir_asset(subdir: str):
+    async def handler(request: web.Request) -> web.StreamResponse:
+        name = request.match_info.get("name", "")
+        if not name or "/" in name or "\\" in name or ".." in name:
+            return web.Response(status=404, text="Not found")
+        path = WEBAPP_DIR / subdir / name
+        if not path.is_file():
+            return web.Response(status=404, text="Not found")
+        return _static_asset_response(request, path)
+    return handler
+
+
+async def web_font(request: web.Request) -> web.StreamResponse:
+    name = request.match_info.get("name", "")
+    if name not in _FONT_FILES:
+        return web.Response(status=404, text="Not found")
+    return web.FileResponse(
+        WEBAPP_DIR / "fonts" / name,
+        headers={
+            "Content-Type": "font/woff2",
+            "Cache-Control": "public, max-age=86400",
+            "X-Robots-Tag": "noindex, nofollow, noarchive",
+        },
+    )
+
+
+def create_web_app() -> web.Application:
+    app = web.Application(client_max_size=512 * 1024)
+    app.on_response_prepare.append(_security_headers)
+    app.router.add_get("/", web_index)
+    app.router.add_get("/index.html", web_index)
+    app.router.add_get("/app.css", _asset_handler("app.css"))
+    app.router.add_get("/app.js", _asset_handler("app.js"))
+    app.router.add_get("/style.css", _asset_handler("style.css"))
+    app.router.add_get("/theme.css", _asset_handler("theme.css"))
+    app.router.add_get("/liquid-design.css", _asset_handler("liquid-design.css"))
+    app.router.add_get("/theme.js", _asset_handler("theme.js"))
+    app.router.add_get("/boot-loader.js", _asset_handler("boot-loader.js"))
+    app.router.add_get("/manifest.webmanifest", _asset_handler("manifest.webmanifest"))
+    app.router.add_get("/pwa-login.css", _asset_handler("pwa-login.css"))
+    app.router.add_get("/assets/{name}", web_asset)
+    app.router.add_get("/ducks/{name}", _web_subdir_asset("ducks"))
+    app.router.add_get("/lottie/{name}", _web_subdir_asset("lottie"))
+    app.router.add_get("/favicon.svg", _asset_handler("favicon.svg"))
+    app.router.add_get("/fonts/{name}", web_font)
+    app.router.add_get("/api/config", web_config)
+    app.router.add_get("/api/me", web_me)
+    app.router.add_get("/api/trending", web_trending)
+    app.router.add_post("/api/like", web_like)
+    app.router.add_post("/api/listen", web_listen)
+    app.router.add_get("/api/leaderboard", web_leaderboard)
+    app.router.add_post("/api/playlists", web_playlists)
+    app.router.add_post("/api/playlists/add", web_playlists_add)
+    app.router.add_get("/api/profile/avatar", web_profile_avatar)
+    app.router.add_get("/api/auth/session", web_auth_session)
+    app.router.add_post("/api/auth/webapp", web_auth_webapp)
+    app.router.add_post("/api/auth/logout", web_auth_logout)
+    app.router.add_post("/api/auth/start", web_auth_start)
+    app.router.add_get("/api/auth/poll", web_auth_poll)
+    app.router.add_get("/api/search", web_search)
+    app.router.add_get("/api/suggest", web_suggest)
+    app.router.add_get("/api/wave", web_wave)
+    app.router.add_get("/api/lyrics", web_lyrics)
+    app.router.add_post("/api/prepare", web_prepare)
+    app.router.add_get("/api/stream/{id}", web_stream)
+    app.router.add_get("/api/file/{token}", web_file, allow_head=False)
+    app.router.add_post("/api/share", web_share)
+    app.router.add_get("/api/pub/{token}", web_pub_file, allow_head=True)
+    app.router.add_get("/api/file/{token}/status", web_file_status)
+    app.router.add_delete("/api/file/{token}", web_file_cancel)
+    app.router.add_get("/healthz", lambda request: web.json_response({"ok": True}))
+    app.router.add_get("/api/yt/health", web_yt_health)
+    return app
+
+
+async def start_webapp() -> web.AppRunner:
+    DOWNLOAD_DIR.mkdir(parents=True, exist_ok=True)
+    for stale in DOWNLOAD_DIR.iterdir():
+        if stale.is_file():
+            _secure_delete(stale)
+    DOWNLOAD_META.clear()
+    STREAM_CACHE_DIR.mkdir(parents=True, exist_ok=True)
+    runner = web.AppRunner(create_web_app(), access_log=None)
+    await runner.setup()
+    site = web.TCPSite(runner, WEBAPP_HOST, WEBAPP_PORT)
+    await site.start()
+    log.info("Mini App: http://%s:%s/ (публичный URL: %s)", WEBAPP_HOST, WEBAPP_PORT, WEBAPP_URL or "не задан")
+    return runner
+
+
+async def temp_cleanup_loop() -> None:
+    while True:
+        try:
+            now = time.time()
+            if DOWNLOAD_DIR.exists():
+                for path in DOWNLOAD_DIR.iterdir():
+                    if not path.is_file() or path.stem in DOWNLOADS_IN_FLIGHT:
+                        continue
+                    try:
+                        mtime = path.stat().st_mtime
+                    except FileNotFoundError:
+                        continue
+                    if now - mtime > DOWNLOAD_TTL:
+                        _secure_delete(path)
+                        DOWNLOAD_META.pop(path.stem, None)
+            if STREAM_CACHE_DIR.exists():
+                for path in STREAM_CACHE_DIR.iterdir():
+                    if not path.is_file():
+                        continue
+                    try:
+                        mtime = path.stat().st_mtime
+                    except FileNotFoundError:
+                        continue
+                    if now - mtime > STREAM_CACHE_TTL:
+                        _secure_delete(path)
+            monotonic_now = time.monotonic()
+            for key, hits in list(_RATE.items()):
+                while hits and monotonic_now - hits[0] >= 120:
+                    hits.popleft()
+                if not hits:
+                    _RATE.pop(key, None)
+        except Exception:
+            log.exception("download cleanup failed")
+        await asyncio.sleep(30)
+
+
+def webapp_kb() -> InlineKeyboardMarkup | None:
+    if not WEBAPP_URL:
+        return None
+    return InlineKeyboardMarkup(inline_keyboard=[[
+        InlineKeyboardButton(text="Открыть приложение", web_app=WebAppInfo(url=WEBAPP_URL))
+    ]])
+
+
+# ====================== ХЭНДЛЕРЫ ======================
+
+dp = Dispatcher()
+
+
+@dp.message(CommandStart())
+async def cmd_start(msg: Message, command: CommandObject | None = None) -> None:
+    if not is_allowed(msg.from_user.id):
+        return await msg.answer(f"{E('cross')} Нет доступа.")
+
+    arg = (command.args if command else "") or ""
+
+    if arg.startswith("login_"):
+        code = arg[6:].strip()
+        _cleanup_login_codes()
+        entry = WEB_LOGIN_CODES.get(code)
+        if not entry:
+            return await msg.answer("Ссылка для входа устарела. Вернись на сайт MP3ier и попробуй снова.")
+        user = _normalize_tg_user({
+            "id": msg.from_user.id,
+            "first_name": msg.from_user.first_name or "",
+            "last_name": msg.from_user.last_name or "",
+            "username": msg.from_user.username or "",
+            "auth_date": int(time.time()),
+        })
+        if not user:
+            return await msg.answer("Не удалось подтвердить вход. Попробуй ещё раз.")
+        entry["user"] = user
+        entry["confirmed"] = int(time.time())
+        return await msg.answer("✅ Вход подтверждён. Вернись на сайт MP3ier — он откроется автоматически.")
+
+    # «✨ Чаще всего ищут» из инлайна: топ-5 как кнопки (как выдача поиска).
+    if arg == "top":
+        top = top_tracks(5)
+        if not top:
+            return await msg.answer(
+                f"{E('search')} <b>Чаще всего ищут</b>\n\n"
+                "Пока никто ничего не искал — стань первым! Отправь название трека."
+            )
+        keys = [r["track_id"] for r in top if r.get("track_id")]
+        try:
+            fetched = await asyncio.to_thread(_tracks_by_ids_sync, keys, top)
+        except Exception:
+            fetched = None
+        tracks = (fetched or [])[:5]
+        if not tracks:
+            return await msg.answer(f"{E('cross')} <b>Топ пока недоступен.</b> Попробуй позже.")
+        cleanup_cache()
+        token = secrets.token_urlsafe(6)
+        SEARCHES[token] = {"tracks": tracks, "user_id": msg.from_user.id, "ts": time.time()}
+        await msg.answer(
+            info_text("Чаще всего ищут", "Нажми на трек — пришлю MP3:"),
+            reply_markup=results_kb(token, tracks),
+        )
+        return
+
+    if arg == "miss":
+        return await msg.answer(
+            f"{E('search')} <b>По такому запросу ничего нет.</b>\n\n"
+            "🤕 Такое даже Бетховен бы не сочинил..\n\n"
+            "Проверь опечатки или попробуй другой запрос."
+        )
+
+    if arg == "ok":
+        await msg.answer(
+            info_text(
+                "Поиск музыки — Dydki, YouTube Music, Audius, JioSaavn, Kuwo и другие",
+                f"{E('note2')} Отправь <b>название</b> или <b>исполнителя</b> — найду треки.\n"
+                f"{E('file')} Выбери нужный — пришлю MP3-файлом с обложкой.\n"
+                f"{E('search')} В любом чате: <code>@{BOT_USERNAME} запрос</code> — инлайн-поиск.\n"
+                "<i>Только полные треки: без 30-секундных превью.</i>",
+            )
+        )
+        return
+
+    # Диплинк «Найти трек по названию»: /start t{ID} — прислать аудио этого трека.
+    if arg.startswith("t") and arg[1:].isdigit():
+        row = track_row_by_deep_id(arg)
+        if row is None:
+            return await msg.answer(f"{E('cross')} Трек не найден в базе.")
+        status = await msg.answer(f"{E('load')} <i>Ищу и качаю трек…</i>")
+        asyncio.get_running_loop().run_in_executor(None, bump_hit, row["id"])
+        try:
+            ok = await send_track_audio(msg.bot, msg.chat.id, row, reply_to=status.message_id - 1)
+        except Exception:
+            log.exception("deep-link send failed")
+            ok = False
+        if ok:
+            try:
+                await status.delete()
+            except Exception:
+                pass
+        else:
+            await status.edit_text(f"{E('cross')} <b>Не получилось скачать трек</b>")
+        return
+
+    start_caption = info_text(
+        f"<a href=\"https://telegram.me/{BOT_USERNAME}\">MP3ier</a> — удобный поиск музыки",
+        f"{E('note2')} Отправь мне <b>название трека</b> или <b>имя артиста</b> и я найду его для тебя!\n\n"
+        f"{E('search')} Я поддерживаю inline-режим: <code>@{BOT_USERNAME} запрос</code> — инлайн-поиск.",
+    )
+    app_kb = webapp_kb()
+    gif_path = Path(__file__).parent / "assets" / "hello.mp4"
+    if gif_path.exists() and gif_path.stat().st_size > 0:
+        try:
+            await msg.answer_animation(
+                animation=FSInputFile(gif_path, filename="hello.mp4"),
+                caption=start_caption,
+                reply_markup=app_kb,
+            )
+            return
+        except Exception as e:
+            log.warning("hello.mp4 не отправился (%s) — текстом", e)
+    await msg.answer(start_caption, reply_markup=app_kb)
+
+
+@dp.message(Command("help"))
+async def cmd_help(msg: Message) -> None:
+    if not is_allowed(msg.from_user.id):
+        return
+    await msg.answer(
+        f"{E('search')} <b>Что умеет этот бот?</b>\n\n<i><b>Поиск музыки:</b></i>\n<i>Отправь имя артиста или название композиции и бот найдет для тебя музыку.</i>",
+        reply_markup=webapp_kb(),
+    )
+
+
+@dp.message(Command("app"))
+async def cmd_app(msg: Message) -> None:
+    if not is_allowed(msg.from_user.id):
+        return
+    kb = webapp_kb()
+    if kb is None:
+        return await msg.answer(f"{E('cross')} Приложение пока не настроено.")
+    await msg.answer(f"{E('note')} <b>Поиск музыки</b>", reply_markup=kb)
+
+
+@dp.inline_query()
+async def on_inline(q: InlineQuery) -> None:
+    query = (q.query or "").strip()
+    if not is_allowed(q.from_user.id):
+        return await q.answer(
+            [InlineQueryResultArticle(
+                id="denied",
+                title="❌ Нет доступа",
+                input_message_content=InputTextMessageContent(message_text="❌ Нет доступа к боту"),
+            )],
+            cache_time=300,
+        )
+
+    # --- Пустой запрос: топ-5 чаще всего ищут ---
+    if not query:
+        return await _inline_top(q)
+    if not PROVIDERS:
+        return await q.answer([], cache_time=1, switch_pm_text="Сервис поднимается…", switch_pm_parameter="ok")
+
+    # --- Поиск с кэшем выдачи ---
+    cached = _cache_get(SEARCH_CACHE, query.lower(), SEARCH_CACHE_TTL)
+    if cached is not None:
+        tracks = cached
+    else:
+        try:
+            tracks = await search_all(query, INLINE_LIMIT)
+        except Exception as e:
+            log.warning("inline search failed: %s", e)
+            return await q.answer(
+                [], cache_time=5,
+                switch_pm_text="🤕 Такое даже Бетховен бы не сочинил..", switch_pm_parameter="miss",
+            )
+        _cache_put(SEARCH_CACHE, query.lower(), tracks, SEARCH_CACHE_TTL)
+
+    if not tracks:
+        return await q.answer(
+            [], cache_time=60,
+            switch_pm_text="🤕 Такое даже Бетховен бы не сочинил..", switch_pm_parameter="miss",
+        )
+
+    # Общее число найденных (до лимита): отдаём по оригинальной выдаче
+    out = await _build_inline_results(tracks)
+    return await q.answer(
+        out, cache_time=120, is_personal=True,
+        switch_pm_text=f"Поиск • Найдено: {len(tracks)} шт.", switch_pm_parameter="ok",
+    )
+
+
+async def _build_inline_results(tracks: list) -> list:
+    """Кэш file_id -> мгновенное аудио; иначе прямая CDN-ссылка -> аудио;
+    иначе карточка-диплинк. Ссылки резолвятся параллельно."""
+    rows = ensure_tracks(tracks)
+    need_link = [i for i, r in enumerate(rows) if not r["file_id"]]
+    links: dict[int, str | None] = {}
+    if need_link:
+        found = await asyncio.gather(
+            *(asyncio.to_thread(_direct_link_sync, tracks[i]) for i in need_link),
+            return_exceptions=True,
+        )
+        links = {i: (None if isinstance(res, Exception) else res) for i, res in zip(need_link, found)}
+
+    out = []
+    for i, t in enumerate(tracks):
+        row = rows[i]
+        title = t.get("title") or "?"
+        duration_ms = t.get("duration_ms") or 0
+        caption = audio_caption(title, artists_of(t), human_duration(duration_ms), row["id"])
+        if row["file_id"]:
+            out.append(InlineQueryResultCachedAudio(
+                id=f"tr{row['id']}",
+                audio_file_id=row["file_id"],
+                caption=caption,
+                parse_mode="HTML",
+            ))
+        elif links.get(i):
+            out.append(InlineQueryResultAudio(
+                id=f"tr{row['id']}",
+                audio_url=links[i],
+                title=title,
+                performer=artists_of(t),
+                audio_duration=duration_ms // 1000,
+                caption=caption,
+                parse_mode="HTML",
+            ))
+        else:
+            card = (
+                f"{E('file')} <b>{html.escape(title)}</b>\n"
+                f"{E('artist')} <i>{html.escape(artists_of(t))}</i>\n"
+                f"{E('clock')} <code>{human_duration(duration_ms)}</code>\n\n"
+                f"{E('search')} <a href=\"{deep_link(row['id'])}\">Найти трек по названию</a> — "
+                f"бот пришлёт MP3."
+            )
+            out.append(InlineQueryResultArticle(
+                id=f"tr{row['id']}",
+                title=f"🎧 {track_label(t)}"[:64],
+                description=f"⏱ {human_duration(duration_ms)} · нажмите — бот пришлёт MP3",
+                thumbnail_url=inline_thumbnail_url(t),
+                input_message_content=InputTextMessageContent(message_text=card, parse_mode="HTML"),
+            ))
+    return out
+
+
+async def _inline_top(q: InlineQuery) -> None:
+    """Пустой инлайн-запрос: топ-5 треков, которые ищут чаще всего."""
+    if not PROVIDERS:
+        return await q.answer([], cache_time=1, switch_pm_text="✨ Чаще всего ищут", switch_pm_parameter="top")
+    cached = _cache_get(TOP_CACHE, "top", TOP_CACHE_TTL)
+    tracks = cached
+    if tracks is None:
+        top = top_tracks(5)
+        if not top:
+            return await q.answer(
+                [], cache_time=30,
+                switch_pm_text="✨ Чаще всего ищут", switch_pm_parameter="top",
+            )
+        keys = [r["track_id"] for r in top if r.get("track_id")]
+        try:
+            fetched = await asyncio.to_thread(_tracks_by_ids_sync, keys, top)
+        except Exception as e:
+            log.warning("top fetch failed: %s", e)
+            return await q.answer([], cache_time=10, switch_pm_text="✨ Чаще всего ищут", switch_pm_parameter="top")
+        tracks = (fetched or [])[:5]
+        _cache_put(TOP_CACHE, "top", tracks, TOP_CACHE_TTL)
+    if not tracks:
+        return await q.answer([], cache_time=30, switch_pm_text="✨ Чаще всего ищут", switch_pm_parameter="top")
+    out = await _build_inline_results(tracks)
+    await q.answer(out, cache_time=30, is_personal=True,
+                   switch_pm_text="✨ Чаще всего ищут", switch_pm_parameter="top")
+
+
+@dp.chosen_inline_result()
+async def on_chosen(res) -> None:
+    """Пользователь нажал инлайн-результат tr{id} — фиксируем популярность."""
+    rid = (res.result_id or "")
+    if rid.startswith("tr") and rid[2:].isdigit():
+        asyncio.get_running_loop().run_in_executor(None, bump_hit, int(rid[2:]))
+
+
+@dp.message(F.text & ~F.text.startswith("/"))
+async def on_query(msg: Message) -> None:
+    if not is_allowed(msg.from_user.id):
+        return await msg.answer(f"{E('cross')} Нет доступа")
+    query = msg.text.strip()
+    if not query:
+        return
+    if not PROVIDERS:
+        return await msg.answer(f"{E('load')} Сервис ещё поднимается, попробуй через минуту")
+
+    status = await msg.answer(f"{E('search')} Ищу <i>{html.escape(query[:120])}</i>…")
+    await msg.bot.send_chat_action(msg.chat.id, ChatAction.TYPING)
+
+    try:
+        tracks = await search_all(query, RESULTS_LIMIT)
+    except AudiusAuthError:
+        return await status.edit_text(f"{E('cross')} <b>Ключ Audius API недействителен</b>")
+    except Exception as e:
+        log.exception("search failed")
+        return await status.edit_text(
+            f"{E('cross')} <b>Ошибка поиска</b>\n<i>{html.escape(str(e)[:200])}</i>"
+        )
+
+    if not tracks:
+        return await status.edit_text(f"{E('cross')} <b>Ничего не найдено</b>")
+
+    cleanup_cache()
+    token = secrets.token_urlsafe(6)
+    SEARCHES[token] = {"tracks": tracks, "user_id": msg.from_user.id, "ts": time.time()}
+
+    await status.edit_text(
+        info_text("Нашёл треки", "Выбери, какой отправить:") + f"\n\n<i>запрос: {html.escape(query[:120])}</i>",
+        reply_markup=results_kb(token, tracks),
+    )
+
+
+@dp.callback_query(F.data.startswith("pick:"))
+async def on_pick(cb: CallbackQuery) -> None:
+    if not is_allowed(cb.from_user.id):
+        return await cb.answer("Нет доступа", show_alert=True)
+
+    _, token, idx_s = cb.data.split(":", 2)
+    rec = SEARCHES.get(token)
+    if not rec or rec["user_id"] != cb.from_user.id:
+        return await cb.answer("Список устарел, поищи заново", show_alert=True)
+    idx = int(idx_s)
+    if idx >= len(rec["tracks"]):
+        return await cb.answer("Трек недоступен", show_alert=True)
+
+    track = rec["tracks"][idx]
+    SEARCHES.pop(token, None)
+    await cb.answer("Качаю…")
+    asyncio.get_running_loop().run_in_executor(None, bump_hit, ensure_track(track)["id"])
+
+    msg = cb.message
+    try:
+        await msg.edit_reply_markup(reply_markup=None)
+    except Exception:
+        pass
+
+    status = await msg.answer(
+        info_text("Скачиваю", f"{E('file')} <b>{html.escape(track_label(track))}</b>\n{E('load')} <i>качаю MP3 320 kbps…</i>")
+    )
+    await cb.bot.send_chat_action(msg.chat.id, ChatAction.RECORD_VOICE)
+
+    row = ensure_track(track)
+    try:
+        ok = await send_track_audio(cb.bot, msg.chat.id, row, track=track, reply_to=None)
+    except Exception:
+        log.exception("download/send failed")
+        ok = False
+    if ok:
+        try:
+            await status.delete()
+        except Exception:
+            pass
+    else:
+        await status.edit_text(
+            f"{E('cross')} <b>Не получилось.</b>\n<i>Попробуй ещё раз или другой трек</i>"
+        )
+
+
+# ====================== ЗАПУСК ======================
+
+async def providers_init_loop() -> None:
+    """Проверяем провайдеров; при сбое сети повторяем с backoff."""
+    global PROVIDERS
+    backoff = 5
+    while True:
+        try:
+            PROVIDERS = await asyncio.to_thread(_init_providers)
+            log.info("Провайдеры готовы: %s", ", ".join(PROVIDERS))
+            return
+        except Exception as e:
+            log.warning("Провайдеры недоступны (%s); повтор через %ss", e, backoff)
+            await asyncio.sleep(backoff)
+            backoff = min(backoff * 2, 60)
+
+
+async def main() -> None:
+    global _EMOJI, BOT_USERNAME, _BOT
+
+    if not BOT_TOKEN:
+        raise SystemExit("Не задан BOT_TOKEN")
+
+    _EMOJI = _parse_emoji()
+    db_init()
+
+    bot = Bot(token=BOT_TOKEN, default=DefaultBotProperties(parse_mode="HTML"))
+    _BOT = bot
+    me = await bot.get_me()
+    BOT_USERNAME = me.username or ""
+    log.info("Бот @%s запущен. Доступ: %s", BOT_USERNAME, "всем" if not ALLOWED_USERS else sorted(ALLOWED_USERS))
+
+    if WEBAPP_URL:
+        try:
+            await bot.set_chat_menu_button(
+                menu_button=MenuButtonWebApp(text="Поиск музыки", web_app=WebAppInfo(url=WEBAPP_URL))
+            )
+            log.info("Кнопка меню: Mini App %s", WEBAPP_URL)
+        except Exception as e:
+            log.warning("не удалось обновить кнопку меню: %s", e)
+
+    asyncio.create_task(providers_init_loop())
+    try:
+        _web_runner = await start_webapp()
+        asyncio.create_task(temp_cleanup_loop())
+    except Exception:
+        _web_runner = None
+        log.exception("Mini App web server не запустился")
+    await dp.start_polling(bot)
+
+
+if __name__ == "__main__":
+    asyncio.run(main())
