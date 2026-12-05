@@ -80,6 +80,8 @@ const state = {
 
 const audio = new Audio();
 audio.preload = 'metadata';
+let repeatOneEnabled = LS.get('repeat-one', '0') === '1';
+audio.loop = repeatOneEnabled;
 
 const lottieInstances = new Map();
 const lottieData = new Map();
@@ -167,8 +169,11 @@ class ApiError extends Error {
   }
 }
 
-async function api(path, { method = 'GET', body, signal } = {}) {
-  const init = { method, credentials: 'include', signal };
+async function api(path, { method = 'GET', body, signal, timeoutMs = 0 } = {}) {
+  const controller = !signal && timeoutMs > 0 ? new AbortController() : null;
+  const requestSignal = signal || controller?.signal;
+  const timeoutId = controller ? window.setTimeout(() => controller.abort(), timeoutMs) : 0;
+  const init = { method, credentials: 'include', signal: requestSignal };
   if (body !== undefined) {
     init.headers = { 'Content-Type': 'application/json' };
     init.body = JSON.stringify(body);
@@ -177,8 +182,10 @@ async function api(path, { method = 'GET', body, signal } = {}) {
   try {
     res = await fetch(path, init);
   } catch (err) {
-    if (err && err.name === 'AbortError') throw err;
+    if (err && err.name === 'AbortError') throw new ApiError(timeoutMs ? 'Операция занимает больше времени. Попробуй ещё раз.' : 'Запрос отменён', 408);
     throw new ApiError('Нет соединения', 0);
+  } finally {
+    if (timeoutId) window.clearTimeout(timeoutId);
   }
   const type = res.headers.get('content-type') || '';
   let data = null;
@@ -329,7 +336,6 @@ async function playIconAnimation(el, replay = false) {
   if (!el || !state.settings.anim || REDUCED) return;
   if (el.dataset.iconBusy === '1') return;
   if (!replay && el.dataset.iconPlayed === '1') return;
-  if (!replay) el.dataset.iconPlayed = '1';
   el.dataset.iconBusy = '1';
   try {
     let animation = lottieInstances.get(el);
@@ -347,9 +353,17 @@ async function playIconAnimation(el, replay = false) {
       lottieInstances.set(el, animation);
       el.dataset.mounted = '1';
     }
+    if (!replay) el.dataset.iconPlayed = '1';
+    delete el.dataset.iconRetries;
     try { animation.goToAndPlay(0, true); } catch { animation.play(); }
   } catch {
-    /* Static dimensions remain as a fallback if an animation fails to load. */
+    const retries = Number(el.dataset.iconRetries || 0);
+    if (retries < 3 && document.contains(el)) {
+      el.dataset.iconRetries = String(retries + 1);
+      window.setTimeout(() => {
+        if (document.contains(el) && !el.dataset.iconPlayed) playIconAnimation(el, false);
+      }, 700 * (retries + 1));
+    }
   } finally {
     delete el.dataset.iconBusy;
   }
@@ -1033,7 +1047,16 @@ function syncSettingsUI() {
     b.setAttribute('aria-checked', on ? 'true' : 'false');
   });
   $('playerShuffle')?.classList.toggle('on', state.settings.shuffle);
-  $('playerRepeat')?.classList.toggle('on', state.settings.repeat);
+  $('playerRepeat')?.classList.toggle('on', repeatOneEnabled);
+  $('playerRepeat')?.setAttribute('aria-label', repeatOneEnabled ? 'Повтор трека включён' : 'Повтор трека выключен');
+}
+
+function toggleRepeatOne() {
+  repeatOneEnabled = !repeatOneEnabled;
+  audio.loop = repeatOneEnabled;
+  LS.set('repeat-one', repeatOneEnabled ? '1' : '0');
+  haptic();
+  syncSettingsUI();
 }
 
 function toggleSetting(key) {
@@ -1197,6 +1220,7 @@ function playTrack(track, listKey = '', list = null, index = 0) {
   state.index = index >= 0 ? index : 0;
   if (state.index < 0) state.index = 0;
   state.duration = trackSeconds(track);
+  audio.loop = repeatOneEnabled;
   audio.src = 'api/stream/' + encodeURIComponent(track.id);
   const promise = audio.play();
   if (promise && promise.catch) promise.catch(() => toast('Не удалось включить трек'));
@@ -1578,7 +1602,7 @@ async function prepareDownload(track) {
   haptic();
   toast('Готовлю файл…');
   try {
-    const r = await api('api/prepare', { method: 'POST', body: { id: track.id } });
+    const r = await api('api/prepare', { method: 'POST', body: { id: track.id }, timeoutMs: 10 * 60 * 1000 });
     if (r && r.url) {
       triggerDownload(r.url, r.filename);
       toast('Файл готов');
@@ -2037,7 +2061,7 @@ $('playerPlay')?.addEventListener('click', togglePlay);
 $('playerPrev')?.addEventListener('click', prevTrack);
 $('playerNext')?.addEventListener('click', () => nextTrack(false));
 $('playerShuffle')?.addEventListener('click', () => toggleSetting('shuffle'));
-$('playerRepeat')?.addEventListener('click', () => toggleSetting('repeat'));
+$('playerRepeat')?.addEventListener('click', toggleRepeatOne);
 $('playerLike')?.addEventListener('click', () => { if (state.current) toggleLike(state.current); });
 $('playerLyrics')?.addEventListener('click', () => openLyrics(state.current));
 $('playerAdd')?.addEventListener('click', () => openAddToPlaylist(state.current));
