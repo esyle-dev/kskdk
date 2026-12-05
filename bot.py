@@ -5185,20 +5185,23 @@ async def web_playlist_cover_upload(request: web.Request) -> web.Response:
     if playlist is None:
         return _json_error("Плейлист не найден.", 404)
 
-    try:
-        with Image.open(io.BytesIO(payload)) as source:
+    def _sanitize_cover(raw: bytes) -> bytes:
+        with Image.open(io.BytesIO(raw)) as source:
             if source.format not in {"JPEG", "PNG", "WEBP"}:
-                return _json_error("Формат изображения не поддерживается.", 415)
+                raise ValueError("unsupported image format")
             if source.width < 64 or source.height < 64 or source.width * source.height > PLAYLIST_COVER_MAX_PIXELS:
-                return _json_error("Недопустимые размеры изображения.", 413)
+                raise ValueError("invalid image dimensions")
             source.verify()
-        with Image.open(io.BytesIO(payload)) as source:
+        with Image.open(io.BytesIO(raw)) as source:
             source.load()
             image = source.convert("RGB")
             image.thumbnail((1600, 1600), Image.Resampling.LANCZOS)
             out = io.BytesIO()
             image.save(out, format="WEBP", quality=88, method=5)
-            clean_image = out.getvalue()
+            return out.getvalue()
+
+    try:
+        clean_image = await asyncio.to_thread(_sanitize_cover, bytes(payload))
     except (UnidentifiedImageError, OSError, ValueError, Image.DecompressionBombError):
         return _json_error("Файл повреждён или не является изображением.", 415)
 
