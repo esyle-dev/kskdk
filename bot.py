@@ -5221,7 +5221,7 @@ async def web_playlist_cover_upload(request: web.Request) -> web.Response:
                       user.get("history", []))
     if old_cover.startswith(f"/api/playlist-cover/{user_id}/"):
         old_name = old_cover.rsplit("/", 1)[-1]
-        if re.fullmatch(r"[a-f0-9]{32}\\.webp", old_name):
+        if re.fullmatch(r"[a-f0-9]{32}\.webp", old_name):
             (user_dir / old_name).unlink(missing_ok=True)
     return web.json_response({"ok": True, "cover": playlist["cover"]})
 
@@ -5236,7 +5236,7 @@ async def web_playlist_cover(request: web.Request) -> web.Response:
     except (TypeError, ValueError):
         return web.Response(status=404, text="Not found")
     filename = request.match_info.get("filename", "")
-    if requested_user != user_id or not re.fullmatch(r"[a-f0-9]{32}\\.webp", filename):
+    if requested_user != user_id or not re.fullmatch(r"[a-f0-9]{32}\.webp", filename):
         return web.Response(status=404, text="Not found")
     path = PLAYLIST_COVER_DIR / str(user_id) / filename
     if not path.is_file():
