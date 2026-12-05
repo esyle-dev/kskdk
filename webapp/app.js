@@ -327,8 +327,10 @@ function mountDucks(root = document) {
 
 async function playIconAnimation(el, replay = false) {
   if (!el || !state.settings.anim || REDUCED) return;
+  if (el.dataset.iconBusy === '1') return;
   if (!replay && el.dataset.iconPlayed === '1') return;
   if (!replay) el.dataset.iconPlayed = '1';
+  el.dataset.iconBusy = '1';
   try {
     let animation = lottieInstances.get(el);
     if (!animation) {
@@ -347,9 +349,30 @@ async function playIconAnimation(el, replay = false) {
     }
     try { animation.goToAndPlay(0, true); } catch { animation.play(); }
   } catch {
-    /* Static dimensions remain as a fallback if the animation cannot load. */
+    /* Static dimensions remain as a fallback if an animation fails to load. */
+  } finally {
+    delete el.dataset.iconBusy;
   }
 }
+
+function mountIconLotties(root = document) {
+  if (!root) return;
+  const nodes = [];
+  if (root.nodeType === 1 && root.matches?.('[data-icon-lottie]')) nodes.push(root);
+  if (root.querySelectorAll) nodes.push(...root.querySelectorAll('[data-icon-lottie]'));
+  nodes.forEach((el) => {
+    if (!el.dataset.iconPlayed && !el.dataset.iconBusy) playIconAnimation(el, false);
+  });
+}
+
+const iconLottieObserver = new MutationObserver((records) => {
+  records.forEach((record) => {
+    record.addedNodes.forEach((node) => {
+      if (node.nodeType === 1) mountIconLotties(node);
+    });
+  });
+});
+iconLottieObserver.observe(document.documentElement, { childList: true, subtree: true });
 
 function playTabIcon(view) {
   const button = qs('.tabbar button[data-go="' + view + '"]');
@@ -2061,8 +2084,62 @@ setInterval(() => {
   }
 }, 15000);
 
+function setupCrystalControl() {
+  const wrap = qs('.crystal-wrap');
+  if (!wrap || wrap.dataset.dragReady === '1') return;
+  wrap.dataset.dragReady = '1';
+  let x = 0, y = 0, vx = 0, vy = 0, active = false, raf = 0;
+  const render = () => {
+    wrap.style.transform = 'perspective(720px) rotateX(' + x.toFixed(2) + 'deg) rotateY(' + y.toFixed(2) + 'deg)';
+  };
+  const stop = () => {
+    if (raf) cancelAnimationFrame(raf);
+    raf = 0;
+  };
+  const inertia = () => {
+    if (active) return;
+    x += vx;
+    y += vy;
+    vx *= 0.94;
+    vy *= 0.94;
+    render();
+    if (Math.abs(vx) + Math.abs(vy) > 0.08) raf = requestAnimationFrame(inertia);
+    else { vx = 0; vy = 0; raf = 0; }
+  };
+  wrap.addEventListener('pointerdown', (event) => {
+    active = true;
+    stop();
+    vx = 0;
+    vy = 0;
+    wrap.classList.add('dragging');
+    try { wrap.setPointerCapture(event.pointerId); } catch {}
+  });
+  wrap.addEventListener('pointermove', (event) => {
+    if (!active) return;
+    const dx = event.movementX || 0;
+    const dy = event.movementY || 0;
+    y += dx * 0.72;
+    x = Math.max(-65, Math.min(65, x - dy * 0.72));
+    vx = dx * 0.72;
+    vy = -dy * 0.72;
+    render();
+  });
+  const release = () => {
+    if (!active) return;
+    active = false;
+    wrap.classList.remove('dragging');
+    raf = requestAnimationFrame(inertia);
+  };
+  wrap.addEventListener('pointerup', release);
+  wrap.addEventListener('pointercancel', release);
+  wrap.addEventListener('lostpointercapture', release);
+  render();
+}
+
 async function boot() {
   applySettings();
+  mountIconLotties(document);
+  setupCrystalControl();
   initTelegram();
   renderSearchChips();
   loadConfig();
