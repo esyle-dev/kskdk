@@ -1976,6 +1976,18 @@ document.addEventListener('change', async (event) => {
   }
 });
 
+const IOS_PRESS_SELECTOR = '.btn,.chip,.ntile,.icon-btn,.player-small,.player-mid,.player-play,.player-action,.mini-btn,.tabbar button,.segmented button,.sheet-action,.link-btn';
+document.addEventListener('pointerdown', (event) => {
+  const target = event.target.closest(IOS_PRESS_SELECTOR);
+  if (target && !target.disabled) target.classList.add('is-pressed');
+});
+const clearIOSPress = () => {
+  document.querySelectorAll('.is-pressed').forEach((el) => el.classList.remove('is-pressed'));
+};
+document.addEventListener('pointerup', clearIOSPress);
+document.addEventListener('pointercancel', clearIOSPress);
+window.addEventListener('blur', clearIOSPress);
+
 document.addEventListener('click', (event) => {
   const iconButton = event.target.closest('[data-icon-button]');
   const icon = iconButton?.querySelector('[data-icon-lottie]') || event.target.closest('[data-icon-lottie]');
