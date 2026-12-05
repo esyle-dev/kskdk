@@ -5366,10 +5366,12 @@ async def web_stream(request: web.Request) -> web.StreamResponse:
                 "Cache-Control": "private, max-age=86400",
                 "X-Content-Type-Options": "nosniff",
             })
-        elif not url.startswith("https://"):
-            resolve = getattr(client, "resolve_stream", None)
-            if resolve is not None:
-                url = await asyncio.to_thread(resolve, track) or ""
+        resolve = getattr(client, "resolve_stream", None)
+        if provider in {"yandex", "vk"} and resolve is not None:
+            # Refresh expiring provider URLs for every new playback request.
+            url = await asyncio.to_thread(resolve, track) or url
+        elif not url.startswith("https://") and resolve is not None:
+            url = await asyncio.to_thread(resolve, track) or ""
         if not url.startswith("https://"):
             return web.Response(status=404, text="Not found")
         range_header = request.headers.get("Range") or ""
@@ -5386,7 +5388,16 @@ async def web_stream(request: web.Request) -> web.StreamResponse:
         if open_audio is None:
             log.info("Mini App: stream id=%s provider=%s (redirect)", row_id, provider)
             return web.HTTPFound(url, headers={"Cache-Control": "no-store"})
-        upstream = await asyncio.to_thread(open_audio, url, request.headers.get("Range"))
+        try:
+            upstream = await asyncio.to_thread(open_audio, url, request.headers.get("Range"))
+        except Exception:
+            if provider not in {"yandex", "vk"} or resolve is None:
+                raise
+            fresh_url = await asyncio.to_thread(resolve, track)
+            if not fresh_url or fresh_url == url:
+                raise
+            url = fresh_url
+            upstream = await asyncio.to_thread(open_audio, url, request.headers.get("Range"))
         log.info("Mini App: stream id=%s provider=%s (proxy)", row_id, provider)
         ctype = (upstream.headers.get("Content-Type") or "").lower()
         if "audio" not in ctype:
@@ -5842,6 +5853,7 @@ def create_web_app() -> web.Application:
     app.router.add_get("/assets/{name}", web_asset)
     app.router.add_get("/ducks/{name}", _web_subdir_asset("ducks"))
     app.router.add_get("/lottie/{name}", _web_subdir_asset("lottie"))
+    app.router.add_get("/icons/{name}", _web_subdir_asset("icons"))
     app.router.add_get("/favicon.svg", _asset_handler("favicon.svg"))
     app.router.add_get("/fonts/{name}", web_font)
     app.router.add_get("/api/config", web_config)
