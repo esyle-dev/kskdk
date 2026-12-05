@@ -2531,72 +2531,78 @@ class YandexMusicClient:
 
 
 class VkClient:
-    """Неофициальный VK audio API (Kate Mobile). Нужен VK_ACCESS_TOKEN."""
+    """VK music provider using the vkpymusic Service API."""
 
     name = "vk"
 
-    def __init__(self, token: str, user_agent: str, version: str, base_url: str = VK_BASE_URL):
-        self.token = token
-        self.version = version
-        self.base_url = base_url.rstrip("/")
-        self.session = requests.Session()
-        self.session.headers.update({
-            "Accept": "application/json",
-            "User-Agent": user_agent,
-        })
+    def __init__(self, token: str, user_agent: str = VK_USER_AGENT):
+        from vkpymusic import Service
+        self.service = Service(user_agent, token)
 
-    def _call(self, method: str, params: dict):
-        params = dict(params)
-        params.update({"access_token": self.token, "v": self.version})
-        resp = self.session.get(f"{self.base_url}/{method}", params=params, timeout=20)
-        resp.raise_for_status()
-        try:
-            payload = resp.json()
-        except ValueError as e:
-            raise ProviderError(f"VK: некорректный JSON: {e}") from e
-        if payload.get("error"):
-            err = payload["error"]
-            raise ProviderError(f"VK: {err.get('error_msg') or err}")
-        return payload.get("response")
+    def _normalize(self, song) -> dict:
+        raw = song.to_dict() if hasattr(song, "to_dict") else vars(song)
+        owner = str(raw.get("owner_id") or "")
+        native = str(raw.get("track_id") or raw.get("id") or "")
+        key_id = f"{owner}_{native}" if owner and native else native
+        url = str(raw.get("url") or "")
+        track = _base_track("vk", key_id)
+        track.update({
+            "title": _clean_text(raw.get("title") or "?"),
+            "artist": _clean_text(raw.get("artist") or "—"),
+            "album": None,
+            "album_id": "",
+            "year": None,
+            "genre": None,
+            "duration_ms": int(raw.get("duration") or 0) * 1000,
+            "artwork": {},
+            "stream_url": url or None,
+            "download_url": url or None,
+            "permalink": f"https://vk.com/audio{key_id}" if key_id else None,
+            "playable": bool(url) and bool(key_id),
+            "preview": False,
+            "ext": "m3u8" if ".m3u8" in url.lower() else "mp3",
+        })
+        return track
 
     def search(self, query: str, limit: int = 10) -> list[dict]:
-        response = self._call("audio.search", {
-            "q": query,
-            "count": max(1, min(limit, 50)),
-            "sort": 0,
-            "autocomplete": 1,
-            "lyrics": 0,
-            "performer_only": 0,
-        })
-        items = (response or {}).get("items") or []
-        return [t for t in (self._normalize(r) for r in items) if t["playable"]]
+        songs = self.service.search_songs_by_text(query, count=max(1, min(limit, 50)))
+        out = []
+        for song in songs or []:
+            try:
+                track = self._normalize(song)
+                if track["playable"]:
+                    out.append(track)
+            except Exception:
+                log.debug("VK: пропущен некорректный результат", exc_info=True)
+        return out
 
     def get_track(self, track_id: str) -> dict | None:
         if not track_id:
             return None
-        response = self._call("audio.getById", {"audios": track_id})
-        items = response if isinstance(response, list) else []
-        if not items:
+        songs = self.service.get_songs_by_id([str(track_id)])
+        if not songs:
             return None
-        track = self._normalize(items[0])
+        track = self._normalize(songs[0])
         return track if track["playable"] else None
 
     def get_tracks(self, track_ids: list[str]) -> list[dict]:
-        ids = [str(tid) for tid in track_ids if tid]
+        ids = [str(x) for x in track_ids if x]
         if not ids:
             return []
         try:
-            response = self._call("audio.getById", {"audios": ",".join(ids)})
+            songs = self.service.get_songs_by_id(ids)
         except Exception as e:
             log.info("VK get_tracks failed: %s", e)
             return []
-        items = response if isinstance(response, list) else []
-        by_id = {}
-        for raw in items:
-            track = self._normalize(raw)
-            if track["playable"]:
-                by_id[track["id"]] = track
-        return [by_id[tid] for tid in ids if tid in by_id]
+        found = {}
+        for song in songs or []:
+            try:
+                track = self._normalize(song)
+                if track["playable"]:
+                    found[track["id"]] = track
+            except Exception:
+                continue
+        return [found[key] for key in ids if key in found]
 
     def resolve_stream(self, track: dict) -> str | None:
         try:
@@ -2607,43 +2613,6 @@ class VkClient:
         if fresh:
             return fresh.get("download_url") or fresh.get("stream_url")
         return track.get("download_url") or track.get("stream_url")
-
-    def _normalize(self, raw: dict) -> dict:
-        owner = raw.get("owner_id")
-        native = raw.get("id")
-        key_id = f"{owner}_{native}" if owner is not None and native is not None else str(native or "")
-        track = _base_track("vk", key_id)
-        album = raw.get("album") or {}
-        thumb = album.get("thumb") or {}
-        artwork = {}
-        if thumb.get("photo_300"):
-            artwork["150x150"] = thumb["photo_300"]
-            artwork["480x480"] = thumb["photo_300"]
-        if thumb.get("photo_600"):
-            artwork["480x480"] = thumb["photo_600"]
-            artwork["1000x1000"] = thumb["photo_600"]
-        if thumb.get("photo_1200"):
-            artwork["1000x1000"] = thumb["photo_1200"]
-        url = raw.get("url") or ""
-        ext = "m3u8" if ".m3u8" in url else "mp3"
-        is_stub = "audio_api_unavailable" in url or "аудио доступно" in str(raw.get("title") or "").lower()
-        track.update({
-            "title": raw.get("title") or "?",
-            "artist": raw.get("artist") or "—",
-            "album": album.get("title") or None,
-            "album_id": str(album.get("id") or ""),
-            "year": None,
-            "genre": None,
-            "duration_ms": int(raw.get("duration") or 0) * 1000,
-            "artwork": artwork,
-            "stream_url": url or None,
-            "download_url": url or None,
-            "permalink": None,
-            "playable": bool(url) and not is_stub and not raw.get("is_restricted"),
-            "preview": False,
-            "ext": ext,
-        })
-        return track
 
 
 class YouTubeClient:
@@ -3361,14 +3330,15 @@ class HumyClient:
 def _init_providers() -> dict:
     """Инициализация всех источников. Падение одного не роняет сервис."""
     providers: dict[str, object] = {}
-    if shutil.which(YTDLP_BIN) is not None:
+    # YouTube and its search endpoints are intentionally excluded from new search results.
+    if VK_ACCESS_TOKEN:
         try:
-            providers["youtube"] = YouTubeClient()
-            log.info("YouTube Music готов (yt-dlp)")
-        except Exception:
-            log.exception("YouTube Music недоступен")
+            providers["vk"] = VkClient(VK_ACCESS_TOKEN, VK_USER_AGENT)
+            log.info("VKpyMusic готов")
+        except Exception as e:
+            log.error("VKpyMusic не инициализирован: %s", e)
     else:
-        log.warning("yt-dlp не установлен — YouTube недоступен")
+        log.warning("VK_ACCESS_TOKEN не задан — VK поиск отключён")
     try:
         providers["audius"] = AudiusClient(AUDIUS_BASE_URL, AUDIUS_BEARER, AUDIUS_API_KEY)
         log.info("Audius готов")
@@ -3413,7 +3383,7 @@ _PROVIDER_WEIGHT = {
     "ccmixter": 2,
     "archive": -120,
     "commons": 5,
-    "vk": 12,
+    "vk": 42,
 }
 
 _JUNK_WORDS = (
@@ -3651,7 +3621,7 @@ _PLAYBACK_PREFERENCE = {
     "ccmixter": 50,
     "commons": 50,
     "yandex": 45,
-    "vk": 45,
+    "vk": 75,
     "youtube": 40,
 }
 
@@ -6151,7 +6121,7 @@ async def cmd_start(msg: Message, command: CommandObject | None = None) -> None:
     if arg == "ok":
         await msg.answer(
             info_text(
-                "Поиск музыки — Dydki, YouTube Music, Audius, JioSaavn, Kuwo и другие",
+                "Поиск музыки — VK, Dydki, Audius, JioSaavn, Kuwo и другие",
                 f"{E('note2')} Отправь <b>название</b> или <b>исполнителя</b> — найду треки.\n"
                 f"{E('file')} Выбери нужный — пришлю MP3-файлом с обложкой.\n"
                 f"{E('search')} В любом чате: <code>@{BOT_USERNAME} запрос</code> — инлайн-поиск.\n"
