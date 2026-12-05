@@ -285,63 +285,47 @@ async function mountLottie(el, url) {
   }
 }
 
-const DUCK_CYCLE = ['fair', 'send', 'vote', 'moderation'];
+const DUCK_NAMES = new Set(['fair', 'send', 'vote', 'moderation']);
 
-async function mountDuckCycle(el, index = 0) {
-  if (!el || !document.contains(el) || el.dataset.duckBusy) return;
+async function mountDuckCycle(el) {
+  if (!el || !document.contains(el) || el.dataset.duckBusy || el.dataset.mounted) return;
   el.dataset.duckBusy = '1';
-  const name = DUCK_CYCLE[((index % DUCK_CYCLE.length) + DUCK_CYCLE.length) % DUCK_CYCLE.length];
+  const requested = String(el.dataset.duck || 'fair').toLowerCase();
+  const name = DUCK_NAMES.has(requested) ? requested : 'fair';
   try {
     const [lottie, data] = await Promise.all([getLottie(), fetchAnimation('ducks/' + name + '.json')]);
     if (!document.contains(el)) return;
     const animation = lottie.loadAnimation({
-      container: el,
-      renderer: 'svg',
-      loop: false,
-      autoplay: false,
+      container: el, renderer: 'svg', loop: true, autoplay: false,
       animationData: data,
       rendererSettings: { preserveAspectRatio: 'xMidYMid meet', progressiveLoad: true },
     });
     lottieInstances.set(el, animation);
     el.dataset.mounted = '1';
-    el.dataset.duckIndex = String(index);
-    animation.addEventListener('complete', () => {
-      if (!document.contains(el)) return;
-      lottieInstances.delete(el);
-      try { animation.destroy(); } catch {}
-      el.dataset.mounted = '';
-      el.dataset.duckBusy = '';
-      mountDuckCycle(el, index + 1);
-    });
-    const screen = el.closest('.screen');
-    const sheet = el.closest('.sheet');
-    const player = el.closest('.player');
+    const screen = el.closest('.screen'), sheet = el.closest('.sheet'), player = el.closest('.player');
     const visible = (!screen || screen.classList.contains('on'))
       && (!sheet || sheet.classList.contains('on'))
-      && (!player || player.classList.contains('on'))
-      && !el.closest('[hidden]');
+      && (!player || player.classList.contains('on')) && !el.closest('[hidden]');
     if (state.settings.anim && !REDUCED && visible) animation.play();
     else animation.goToAndStop(0, true);
   } catch {
     /* Keep the empty-state layout usable if an animation fails. */
-  } finally {
-    delete el.dataset.duckBusy;
-  }
+  } finally { delete el.dataset.duckBusy; }
 }
 
 function mountDucks(root = document) {
-  qsa('[data-duck]', root).forEach((el) => {
-    if (!el.dataset.mounted && !el.dataset.duckBusy) {
-      const initial = Math.max(0, DUCK_CYCLE.indexOf(el.dataset.duck || 'fair'));
-      mountDuckCycle(el, initial);
-    }
-  });
+  const nodes = [];
+  if (root?.nodeType === 1 && root.matches?.('[data-duck]')) nodes.push(root);
+  if (root?.querySelectorAll) nodes.push(...root.querySelectorAll('[data-duck]'));
+  nodes.forEach((el) => { if (!el.dataset.mounted && !el.dataset.duckBusy) mountDuckCycle(el); });
 }
 
 async function playIconAnimation(el, replay = false) {
-  if (!el || !state.settings.anim || REDUCED) return;
-  if (el.dataset.iconBusy === '1') return;
-  if (!replay && el.dataset.iconPlayed === '1') return;
+  if (!el) return;
+  const isSettingsIcon = el.classList.contains('settings-icon');
+  const canAnimate = state.settings.anim && !REDUCED;
+  if (isSettingsIcon && replay) return;
+  if (el.dataset.iconBusy === '1' || (!replay && el.dataset.iconPlayed === '1')) return;
   el.dataset.iconBusy = '1';
   try {
     let animation = lottieInstances.get(el);
@@ -349,19 +333,21 @@ async function playIconAnimation(el, replay = false) {
       const [lottie, data] = await Promise.all([getLottie(), fetchAnimation(el.dataset.iconLottie)]);
       if (!document.contains(el)) return;
       animation = lottie.loadAnimation({
-        container: el,
-        renderer: 'svg',
-        loop: false,
-        autoplay: false,
+        container: el, renderer: 'svg', loop: false, autoplay: false,
         animationData: data,
         rendererSettings: { preserveAspectRatio: 'xMidYMid meet', progressiveLoad: true },
       });
       lottieInstances.set(el, animation);
       el.dataset.mounted = '1';
+      try { animation.goToAndStop(0, true); } catch {}
     }
-    if (!replay) el.dataset.iconPlayed = '1';
+    el.dataset.iconPlayed = '1';
     delete el.dataset.iconRetries;
-    try { animation.goToAndPlay(0, true); } catch { animation.play(); }
+    if (replay && !isSettingsIcon && canAnimate) {
+      try { animation.goToAndPlay(0, true); } catch { animation.play(); }
+    } else {
+      try { animation.goToAndStop(0, true); } catch {}
+    }
   } catch {
     const retries = Number(el.dataset.iconRetries || 0);
     if (retries < 3 && document.contains(el)) {
@@ -370,9 +356,7 @@ async function playIconAnimation(el, replay = false) {
         if (document.contains(el) && !el.dataset.iconPlayed) playIconAnimation(el, false);
       }, 700 * (retries + 1));
     }
-  } finally {
-    delete el.dataset.iconBusy;
-  }
+  } finally { delete el.dataset.iconBusy; }
 }
 
 function mountIconLotties(root = document) {
@@ -396,6 +380,12 @@ const iconLottieObserver = new MutationObserver((records) => {
 });
 iconLottieObserver.observe(document.documentElement, { childList: true, subtree: true });
 
+function resetTabIcon(view) {
+  const button = qs('.tabbar button[data-go="' + view + '"]');
+  const icon = button?.querySelector('[data-icon-lottie]');
+  const animation = icon && lottieInstances.get(icon);
+  if (animation) { try { animation.goToAndStop(0, true); } catch {} }
+}
 function playTabIcon(view) {
   const button = qs('.tabbar button[data-go="' + view + '"]');
   const icon = button?.querySelector('[data-icon-lottie]');
@@ -1102,7 +1092,7 @@ function openSettings() {
   el.classList.add('on');
   el.setAttribute('aria-hidden', 'false');
   setSettingsTab(state.settingsTab, false);
-  qsa('[data-icon-lottie]', el).forEach((icon) => playIconAnimation(icon, true));
+  qsa('[data-icon-lottie]:not(.settings-icon)', el).forEach((icon) => playIconAnimation(icon, true));
   updateBodyLock();
   updateBackButton();
 }
@@ -1764,7 +1754,7 @@ function openAbout() {
 function setView(id) {
   if (!VIEWS.includes(id)) id = 'home';
   const previousView = state.view;
-  if (id !== previousView) playTabIcon(id);
+  if (id !== previousView) { resetTabIcon(previousView); playTabIcon(id); }
   state.view = id;
   qsa('.screen').forEach((screen) => screen.classList.toggle('on', screen.id === id));
   const index = VIEWS.indexOf(id);
