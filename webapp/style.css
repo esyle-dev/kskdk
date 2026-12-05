@@ -119,6 +119,8 @@ input[type="search"]::-webkit-search-cancel-button{display:none}
 /* ---------- buttons ---------- */
 .btn{height:52px;border-radius:26px;border:0;width:100%;background:var(--accent);color:var(--on-accent);font-size:17px;font-weight:600;display:flex;align-items:center;justify-content:center;gap:8px;box-shadow:inset 0 1px rgba(255,255,255,.35),0 8px 22px rgba(62,136,247,.24);transition:transform .25s var(--spring),opacity .2s,background .2s;position:relative;overflow:hidden}
 .btn:active:not(:disabled){transform:scale(.965);filter:brightness(.94)}
+.btn.is-pressed:not(:disabled),.chip.is-pressed,.ntile.is-pressed,.icon-btn.is-pressed,.player-small.is-pressed,.player-mid.is-pressed,.player-play.is-pressed,.player-action.is-pressed,.mini-btn.is-pressed,.tabbar button.is-pressed,.segmented button.is-pressed,.sheet-action.is-pressed,.link-btn.is-pressed{transform:scale(.95);filter:brightness(.92);transition-duration:.08s}
+.btn,.chip,.ntile,.icon-btn,.player-small,.player-mid,.player-play,.player-action,.mini-btn,.tabbar button,.segmented button,.sheet-action,.link-btn{-webkit-tap-highlight-color:transparent;touch-action:manipulation}
 .btn:disabled{opacity:.45}
 .btn .ic{width:21px;height:21px}
 .btn.secondary{background:var(--accent-tint);color:var(--link);box-shadow:none}
