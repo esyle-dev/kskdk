@@ -247,10 +247,16 @@ async function getLottie() {
 
 function fetchAnimation(url) {
   if (!lottieData.has(url)) {
-    lottieData.set(url, fetch(url).then((res) => {
+    const request = fetch(url).then((res) => {
       if (!res.ok) throw new Error('animation ' + res.status);
       return res.json();
-    }));
+    }).catch((error) => {
+      // Не кешируем отказавшийся запрос: иначе все последующие retries
+      // получают тот же rejected Promise и иконка навсегда остаётся пустой.
+      lottieData.delete(url);
+      throw error;
+    });
+    lottieData.set(url, request);
   }
   return lottieData.get(url);
 }
