@@ -4099,19 +4099,24 @@ def _cover_sync(track: dict, size: str = "480x480", timeout: float = 20) -> byte
 
 
 async def download_track(track: dict, dst: Path) -> None:
-    """Сначала скачиваем именно выбранный источник; альтернативу пробуем только при сбое."""
+    """Сначала пробуем исходный URL, затем обновлённую ссылку того же провайдера."""
     dst.parent.mkdir(parents=True, exist_ok=True)
-    try:
-        await asyncio.to_thread(_download_sync, track, dst)
-        if dst.exists() and dst.stat().st_size > 1024:
-            return
-        raise RuntimeError("пустой файл после скачивания")
-    except Exception as e:
-        log.info("primary download failed for %s: %s", track.get("key") or track.get("id"), e)
-        dst.unlink(missing_ok=True)
+    last_error: Exception | None = None
+    for refresh in (False, True):
+        try:
+            await asyncio.to_thread(_download_sync, track, dst, refresh)
+            if dst.exists() and dst.stat().st_size > 1024:
+                return
+            raise RuntimeError("пустой файл после скачивания")
+        except Exception as e:
+            last_error = e
+            log.info("provider download failed (refresh=%s) for %s: %s",
+                     refresh, track.get("key") or track.get("id"), e)
+            dst.unlink(missing_ok=True)
 
-    # Ранее Dydki-подмена искалась и скачивалась ДО исходного источника.
-    # Это задерживало загрузку и могло отдавать не тот ремикс/версию.
+    # Только после двух неудач исходного провайдера ищем совместимый дубль.
+    # Это исключает прежнюю ситуацию, когда Dydki подменял версию ещё до
+    # попытки скачать выбранный пользователем оригинальный результат.
     try:
         alt = await asyncio.to_thread(_fast_alt_sync, track)
     except Exception as e:
@@ -4128,15 +4133,9 @@ async def download_track(track: dict, dst: Path) -> None:
             log.info("fast alt download failed: %s", e)
             dst.unlink(missing_ok=True)
 
-    # Последняя попытка: обновить истёкшую ссылку у исходного провайдера.
-    try:
-        await asyncio.to_thread(_download_sync, track, dst, True)
-    except Exception:
-        dst.unlink(missing_ok=True)
-        raise
-    if not (dst.exists() and dst.stat().st_size > 1024):
-        dst.unlink(missing_ok=True)
-        raise RuntimeError("не удалось скачать трек")
+    if last_error:
+        raise RuntimeError("не удалось скачать трек") from last_error
+    raise RuntimeError("не удалось скачать трек")
 
 
 async def get_thumbnail(track: dict, dst: Path) -> Path | None:
