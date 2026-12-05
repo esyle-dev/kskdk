@@ -916,8 +916,8 @@ function renderPlaylistList() {
     return;
   }
   body.innerHTML = '<div class="list-card">' + playlists.map((p) =>
-    '<button class="row" data-playlist="' + escAttr(p.id) + '" type="button">' +
-      '<span class="row-ic blue"><svg class="ic" aria-hidden="true"><use href="#i-list"/></svg></span>' +
+    '<button class="row playlist-row" data-playlist="' + escAttr(p.id) + '" type="button">' +
+      (p.cover ? '<span class="playlist-thumb" style="background-image:url(&quot;' + escAttr(p.cover) + '&quot;)"></span>' : '<span class="row-ic blue"><svg class="ic" aria-hidden="true"><use href="#i-list"/></svg></span>') +
       '<span class="row-main"><span class="row-name">' + esc(p.name) + '</span><span class="row-meta">' + ((p.tracks && p.tracks.length) || 0) + ' треков</span></span>' +
       '<svg class="ic chev" aria-hidden="true"><use href="#i-chev-r"/></svg>' +
     '</button>'
@@ -931,17 +931,24 @@ function renderPlaylistDetail() {
   if (!playlist) { state.libPlaylist = null; renderPlaylistList(); return; }
   const tracks = registerList(playlist.tracks || []);
   state.lists.playlist = tracks;
+  const totalSeconds = tracks.reduce((sum, t) => sum + Math.max(0, Number(t.dur || t.duration || 0)), 0);
+  const coverStyle = playlist.cover ? ' style="background-image:url(&quot;' + escAttr(playlist.cover) + '&quot;)"' : '';
+  const hero = '<section class="playlist-hero">' +
+    '<div class="playlist-hero-bg"' + coverStyle + '></div><div class="playlist-hero-content">' +
+    '<div class="playlist-cover-large"' + coverStyle + '>' + (playlist.cover ? '' : '<svg class="ic"><use href="#i-list"/></svg>') + '</div>' +
+    '<div class="playlist-hero-copy"><h2>' + esc(playlist.name) + '</h2><p>' + tracks.length + ' треков · ' + fmtLong(totalSeconds) + '</p>' +
+    '<button class="btn primary sm" data-action="playlist-cover-pick" type="button">Изменить обложку</button>' +
+    '<input id="playlistCoverInput" type="file" accept="image/jpeg,image/png,image/webp" hidden>' +
+    '</div></div></section>';
   const head = '<div class="lib-detail-head">' +
     '<button class="icon-btn" data-action="lib-back" type="button" aria-label="Назад"><svg class="ic"><use href="#i-chev-l"/></svg></button>' +
-    '<h2>' + esc(playlist.name) + '</h2>' +
-    '<button class="icon-btn" data-action="play-playlist" type="button" aria-label="Играть"><svg class="ic"><use href="#i-play"/></svg></button>' +
+    '<span></span>' +
+    '<button class="icon-btn" data-action="play-playlist" type="button" aria-label="Играть" ' + (!tracks.length ? 'disabled' : '') + '><svg class="ic"><use href="#i-play"/></svg></button>' +
   '</div>';
-  if (!tracks.length) {
-    body.innerHTML = head + emptyState('fair', 'Плейлист пуст', 'Добавляй треки через меню «…» у любой песни.', 'Найти музыку');
-    mountDucks(body);
-    return;
-  }
-  body.innerHTML = head + '<div class="list-card">' + tracks.map((t, i) => trackRow(t, 'playlist', i)).join('') + '</div>';
+  body.innerHTML = head + hero + (tracks.length
+    ? '<div class="list-card">' + tracks.map((t, i) => trackRow(t, 'playlist', i)).join('') + '</div>'
+    : emptyState('fair', 'Плейлист пуст', 'Добавляй треки через меню «…» у любой песни.', 'Найти музыку'));
+  if (!tracks.length) mountDucks(body);
   syncPlayingRows();
 }
 
@@ -1875,6 +1882,9 @@ function handleAction(action) {
     case 'play-playlist':
       playPlaylist();
       break;
+    case 'playlist-cover-pick':
+      $('playlistCoverInput')?.click();
+      break;
     case 'sheet-play': {
       const track = state.sheetTrack;
       if (!track) break;
@@ -1923,6 +1933,41 @@ function onSeek(event) {
   audio.currentTime = (Number(event.target.value) / 1000) * duration;
   updateProgress();
 }
+
+
+document.addEventListener('change', async (event) => {
+  const input = event.target;
+  if (!input || input.id !== 'playlistCoverInput') return;
+  const file = input.files && input.files[0];
+  if (!file) return;
+  const allowed = ['image/jpeg', 'image/png', 'image/webp'];
+  if (!allowed.includes(file.type) || file.size > 8 * 1024 * 1024) {
+    toast('Выбери JPEG, PNG или WebP до 8 МБ');
+    input.value = '';
+    return;
+  }
+  const playlist = (state.me?.playlists || []).find((p) => String(p.id) === String(state.libPlaylist));
+  if (!playlist) { toast('Плейлист не найден'); input.value = ''; return; }
+  const form = new FormData();
+  form.append('playlist', String(playlist.id));
+  form.append('file', file, 'cover');
+  toast('Проверяем и загружаем обложку…');
+  try {
+    const response = await fetch('api/playlists/cover', {
+      method: 'POST', credentials: 'include', body: form,
+    });
+    const data = await response.json().catch(() => ({}));
+    if (!response.ok) throw new Error(data.error || 'Не удалось загрузить обложку');
+    playlist.cover = data.cover;
+    renderLibrary();
+    renderProfilePlaylists();
+    toast('Обложка плейлиста обновлена');
+  } catch (error) {
+    toast(error.message || 'Ошибка загрузки обложки');
+  } finally {
+    input.value = '';
+  }
+});
 
 document.addEventListener('click', (event) => {
   const iconButton = event.target.closest('[data-icon-button]');
