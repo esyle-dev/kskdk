@@ -381,6 +381,8 @@ function mountIconLotties(root = document) {
   if (root.nodeType === 1 && root.matches?.('[data-icon-lottie]')) nodes.push(root);
   if (root.querySelectorAll) nodes.push(...root.querySelectorAll('[data-icon-lottie]'));
   nodes.forEach((el) => {
+    // Не проигрываем иконки скрытой панели настроек при старте страницы.
+    if (el.closest('#settings') && !state.settingsOpen) return;
     if (!el.dataset.iconPlayed && !el.dataset.iconBusy) playIconAnimation(el, false);
   });
 }
@@ -410,9 +412,11 @@ function pauseScreenLottie() {
     const screen = el.closest('.screen');
     const sheet = el.closest('.sheet');
     const player = el.closest('.player');
+    const settingsPanel = el.closest('#settings');
     const hidden = (screen && !screen.classList.contains('on'))
       || (sheet && !sheet.classList.contains('on'))
       || (player && !player.classList.contains('on'))
+      || (settingsPanel && !state.settingsOpen)
       || el.closest('[hidden]')
       || !state.settings.anim;
     try {
@@ -1098,6 +1102,7 @@ function openSettings() {
   el.classList.add('on');
   el.setAttribute('aria-hidden', 'false');
   setSettingsTab(state.settingsTab, false);
+  qsa('[data-icon-lottie]', el).forEach((icon) => playIconAnimation(icon, true));
   updateBodyLock();
   updateBackButton();
 }
@@ -1109,6 +1114,7 @@ function closeSettings() {
     el.setAttribute('aria-hidden', 'true');
   }
   state.settingsOpen = false;
+  pauseScreenLottie();
   updateBodyLock();
   updateBackButton();
 }
