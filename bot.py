@@ -121,7 +121,7 @@ YANDEX_PROXY_COOLDOWN = int(os.getenv("YANDEX_PROXY_COOLDOWN", "90"))
 VK_ACCESS_TOKEN = os.getenv("VK_ACCESS_TOKEN", "")
 VK_USER_AGENT = os.getenv(
     "VK_USER_AGENT",
-    "KateMobileAndroid/56.1 lite-488 (Android 11; SDK 30; arm64-v8a; unknown; ru)",
+    "VKAndroidApp/4.13.1-1206 (Android 4.4.3; SDK 19; armeabi; ; ru)",
 )
 VK_API_VERSION = os.getenv("VK_API_VERSION", "5.95")
 VK_BASE_URL = os.getenv("VK_BASE_URL", "https://api.vk.com/method")
