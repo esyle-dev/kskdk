@@ -3705,12 +3705,15 @@ def _merge_organism(collected: list[dict], query: str, limit: int) -> list[dict]
         playable = [t for t in group if t.get("playable", True)]
         if not playable:
             continue
+        # Relevance must dominate provider preference. Previously a provider with
+        # a high playback weight could win even when its result poorly matched
+        # the query, surfacing unrelated tracks from compilations/albums.
         best = max(
             playable,
             key=lambda t: (
+                _score_track(t, query),
                 _PLAYBACK_PREFERENCE.get(str(t.get("provider") or ""), 0),
                 _PROVIDER_WEIGHT.get(str(t.get("provider") or ""), 0),
-                _score_track(t, query),
                 -int(t.get("_rank") or 0),
             ),
         )
