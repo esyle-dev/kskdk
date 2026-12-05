@@ -532,3 +532,6 @@ button{max-width:100%}
 
 /* Keep thin JSON/Lottie strokes legible on high-density mobile screens. */
 .icon-lottie svg *[stroke]:not([stroke="none"]){stroke-width:2.7!important;stroke-linecap:round;stroke-linejoin:round;vector-effect:non-scaling-stroke}
+
+/* Settings glyphs remain neutral controls; never use the selected-tab tint. */
+.settings-icon{color:var(--text-secondary)!important}
