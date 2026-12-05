@@ -987,8 +987,8 @@ function renderProfilePlaylists() {
     return;
   }
   el.innerHTML = playlists.slice(0, 5).map((p) =>
-    '<button class="row" data-playlist="' + escAttr(p.id) + '" type="button">' +
-      '<span class="row-ic blue"><svg class="ic" aria-hidden="true"><use href="#i-list"/></svg></span>' +
+    '<button class="row playlist-row" data-playlist="' + escAttr(p.id) + '" type="button">' +
+      (p.cover ? '<span class="playlist-thumb" style="background-image:url(&quot;' + escAttr(p.cover) + '&quot;)"></span>' : '<span class="row-ic blue"><svg class="ic" aria-hidden="true"><use href="#i-list"/></svg></span>') +
       '<span class="row-main"><span class="row-name">' + esc(p.name) + '</span><span class="row-meta">' + ((p.tracks && p.tracks.length) || 0) + ' треков</span></span>' +
       '<svg class="ic chev" aria-hidden="true"><use href="#i-chev-r"/></svg>' +
     '</button>'
