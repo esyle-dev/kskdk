@@ -5214,12 +5214,12 @@ async def web_playlist_cover_upload(request: web.Request) -> web.Response:
         return _json_error("Не удалось сохранить обложку.", 500)
 
     old_cover = str(playlist.get("cover") or "")
-    playlist["cover"] = f"/api/playlist-cover/{user_id}/{filename}"
+    playlist["cover"] = f"api/playlist-cover/{user_id}/{filename}"
     _save_mp3ier_user(user_id, user.get("name", ""), user.get("username", ""),
                       user.get("avatar", ""), user.get("seconds", 0),
                       user.get("likes", []), user.get("playlists", []),
                       user.get("history", []))
-    if old_cover.startswith(f"/api/playlist-cover/{user_id}/"):
+    if old_cover.startswith(f"api/playlist-cover/{user_id}/"):
         old_name = old_cover.rsplit("/", 1)[-1]
         if re.fullmatch(r"[a-f0-9]{32}\.webp", old_name):
             (user_dir / old_name).unlink(missing_ok=True)
