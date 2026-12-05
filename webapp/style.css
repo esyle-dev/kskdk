@@ -463,3 +463,43 @@ button{max-width:100%}
   .playlist-form{gap:6px}
   .playlist-form .btn{padding-left:12px;padding-right:12px}
 }
+
+
+/* MP3ier interaction and contrast refinements */
+.crystal-wrap {
+  animation: none !important;
+  cursor: grab;
+  touch-action: none;
+  transform-style: preserve-3d;
+  will-change: transform;
+  filter: drop-shadow(0 12px 24px rgba(0,0,0,.22));
+}
+.crystal-wrap.dragging { cursor: grabbing; }
+.crystal-fallback { transform-style: preserve-3d; }
+.crystal-fallback img {
+  transform: translateZ(14px);
+  backface-visibility: visible;
+  filter: drop-shadow(0 16px 24px rgba(48,161,245,.42));
+}
+.top:before {
+  opacity: .44;
+  background: rgba(0,0,0,.32);
+  backdrop-filter: blur(18px) saturate(145%);
+  -webkit-backdrop-filter: blur(18px) saturate(145%);
+}
+.top.scrolled:before { opacity: .88; }
+.top .icon-btn.glass {
+  background: rgba(0,0,0,.30);
+  border-color: rgba(255,255,255,.15);
+  box-shadow: inset 0 1px 0 rgba(255,255,255,.10), 0 4px 14px rgba(0,0,0,.18);
+}
+.top-title { text-shadow: 0 1px 8px rgba(0,0,0,.42); }
+:root[data-theme="light"] .top:before {
+  background: rgba(0,0,0,.16);
+  opacity: .30;
+}
+:root[data-theme="light"] .top.scrolled:before { opacity: .64; }
+:root[data-theme="light"] .top .icon-btn.glass {
+  background: rgba(0,0,0,.12);
+  border-color: rgba(0,0,0,.12);
+}
