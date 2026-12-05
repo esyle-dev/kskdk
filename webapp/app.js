@@ -1746,7 +1746,7 @@ function openAbout() {
   haptic();
   openSheet('О MP3ier',
     '<div class="about-card"><img src="assets/mp3ier-mark.svg" alt="" width="72" height="72"><b>MP3ier</b><span>Версия 8 · музыка из открытых источников</span></div>' +
-    '<div class="empty-state"><div class="duck" data-duck="vote"></div><h3>Спасибо, что слушаешь</h3><p>Музыка из Audius, YouTube и Internet Archive. Собирай плейлисты и делись треками.</p></div>'
+    '<div class="empty-state"><div class="duck" data-duck="vote"></div><h3>Спасибо, что слушаешь</h3><p>Музыка из VK и других источников. Собирай плейлисты и делись треками.</p></div>'
   );
   mountDucks($('sheetBody'));
 }
