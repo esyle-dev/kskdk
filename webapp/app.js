@@ -1062,6 +1062,7 @@ function syncSettingsUI() {
   $('playerShuffle')?.classList.toggle('on', state.settings.shuffle);
   $('playerRepeat')?.classList.toggle('on', repeatOneEnabled);
   $('playerRepeat')?.setAttribute('aria-label', repeatOneEnabled ? 'Повтор трека включён' : 'Повтор трека выключен');
+  $('playerRepeat')?.setAttribute('aria-pressed', repeatOneEnabled ? 'true' : 'false');
 }
 
 function toggleRepeatOne() {
@@ -1070,6 +1071,7 @@ function toggleRepeatOne() {
   LS.set('repeat-one', repeatOneEnabled ? '1' : '0');
   haptic();
   syncSettingsUI();
+  toast(repeatOneEnabled ? 'Повтор текущего трека включён' : 'Повтор текущего трека выключен');
 }
 
 function toggleSetting(key) {
