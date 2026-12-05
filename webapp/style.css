@@ -91,9 +91,10 @@ input[type="search"]::-webkit-search-cancel-button{display:none}
 
 /* ---------- hero ---------- */
 .award-hero{display:flex;flex-direction:column;align-items:center;text-align:center;padding:8px 16px 0}
-.crystal-wrap{position:relative;width:132px;height:132px;perspective:600px;transform-style:preserve-3d;animation:crystal-turn 8s linear infinite;will-change:transform}
+.crystal-wrap{position:relative;width:132px;height:132px;perspective:700px;transform-style:preserve-3d;animation:none;will-change:auto;touch-action:none;cursor:grab;user-select:none;-webkit-user-select:none}
+.crystal-wrap.dragging{cursor:grabbing}
 .crystal-fallback,.crystal-lottie{position:absolute;inset:0;display:grid;place-items:center}
-.crystal-fallback img{width:100%;height:100%;object-fit:contain;filter:drop-shadow(0 14px 30px rgba(48,161,245,.36))}
+.crystal-fallback canvas{display:block;width:100%;height:100%;overflow:visible;filter:drop-shadow(0 14px 30px rgba(48,161,245,.36));pointer-events:none}
 .crystal-lottie{z-index:1}
 .crystal-lottie svg{width:100%;height:100%;overflow:visible}
 .award-hero h1{margin:8px 0 0;font-size:32px;line-height:1.12;font-weight:800;letter-spacing:-.9px}
