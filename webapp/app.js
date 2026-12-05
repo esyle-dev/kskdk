@@ -2088,7 +2088,7 @@ function setupCrystalControl() {
   const wrap = qs('.crystal-wrap');
   if (!wrap || wrap.dataset.dragReady === '1') return;
   wrap.dataset.dragReady = '1';
-  let x = 0, y = 0, vx = 0, vy = 0, active = false, raf = 0;
+  let x = 0, y = 0, vx = 0, vy = 0, active = false, raf = 0, lastX = 0, lastY = 0;
   const render = () => {
     wrap.style.transform = 'perspective(720px) rotateX(' + x.toFixed(2) + 'deg) rotateY(' + y.toFixed(2) + 'deg)';
   };
@@ -2111,13 +2111,17 @@ function setupCrystalControl() {
     stop();
     vx = 0;
     vy = 0;
+    lastX = event.clientX;
+    lastY = event.clientY;
     wrap.classList.add('dragging');
     try { wrap.setPointerCapture(event.pointerId); } catch {}
   });
   wrap.addEventListener('pointermove', (event) => {
     if (!active) return;
-    const dx = event.movementX || 0;
-    const dy = event.movementY || 0;
+    const dx = event.clientX - lastX;
+    const dy = event.clientY - lastY;
+    lastX = event.clientX;
+    lastY = event.clientY;
     y += dx * 0.72;
     x = Math.max(-65, Math.min(65, x - dy * 0.72));
     vx = dx * 0.72;
