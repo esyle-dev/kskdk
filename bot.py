@@ -3540,7 +3540,7 @@ def _score_track(track: dict, query: str) -> int:
         if any(marker in album for marker in _LIVE_ALBUM_MARKERS):
             score -= 95
         if any(marker in album for marker in _COMPILATION_ALBUM_MARKERS):
-            score -= 65
+            score -= 145
         if title and (album == title or album.startswith(title + " ") or title in album):
             score += 38
     else:
