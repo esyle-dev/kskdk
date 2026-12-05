@@ -3535,12 +3535,15 @@ def _score_track(track: dict, query: str) -> int:
             score -= 50
     if "#" in title:
         score -= 30
-    # Официальные студийные релизы важнее каверов, концертников и сборников.
+    # Официальные студийные релизы важнее концертников и сборников.
+    # "Various Artists" и компиляции часто подмешивают чужие версии треков.
+    if artist in {"various artists", "разные исполнители", "various", "v a"}:
+        score -= 220
     if album:
         if any(marker in album for marker in _LIVE_ALBUM_MARKERS):
-            score -= 95
+            score -= 110
         if any(marker in album for marker in _COMPILATION_ALBUM_MARKERS):
-            score -= 145
+            score -= 230
         if title and (album == title or album.startswith(title + " ") or title in album):
             score += 38
     else:
