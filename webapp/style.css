@@ -117,7 +117,7 @@ input[type="search"]::-webkit-search-cancel-button{display:none}
 
 /* ---------- buttons ---------- */
 .btn{height:52px;border-radius:26px;border:0;width:100%;background:var(--accent);color:var(--on-accent);font-size:17px;font-weight:600;display:flex;align-items:center;justify-content:center;gap:8px;box-shadow:inset 0 1px rgba(255,255,255,.35),0 8px 22px rgba(62,136,247,.24);transition:transform .25s var(--spring),opacity .2s,background .2s;position:relative;overflow:hidden}
-.btn:active:not(:disabled){transform:scale(.96)}
+.btn:active:not(:disabled){transform:scale(.965);filter:brightness(.94)}
 .btn:disabled{opacity:.45}
 .btn .ic{width:21px;height:21px}
 .btn.secondary{background:var(--accent-tint);color:var(--link);box-shadow:none}
@@ -503,3 +503,11 @@ button{max-width:100%}
   background: rgba(0,0,0,.12);
   border-color: rgba(0,0,0,.12);
 }
+
+/* Native-feeling press feedback across touch controls. */
+:where(button,.btn,[role="button"]){-webkit-tap-highlight-color:transparent}
+:where(.icon-btn,.player-small,.player-mid,.player-play,.player-action,.mini-btn,.sheet-action,.tabbar button,.av-btn,.link-btn):active:not(:disabled){transform:scale(.94);filter:brightness(.92)}
+:where(.btn,.icon-btn,.player-small,.player-mid,.player-play,.player-action,.mini-btn,.sheet-action,.tabbar button,.av-btn){transition:transform .18s cubic-bezier(.2,.8,.2,1),filter .18s ease,background-color .18s ease}
+@media (prefers-reduced-motion:reduce){:where(button,.btn,[role="button"]){transition:none!important}}
+.player-bg{transform:scale(1.12);filter:blur(34px) saturate(1.25);opacity:.62}
+.player-scrim{backdrop-filter:blur(22px);-webkit-backdrop-filter:blur(22px)}
