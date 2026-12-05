@@ -135,6 +135,9 @@ BASE_DIR = Path(__file__).resolve().parent
 
 # Mini App
 WEBAPP_DIR = BASE_DIR / "webapp"
+PLAYLIST_COVER_DIR = BASE_DIR / "playlist_covers"
+PLAYLIST_COVER_MAX_BYTES = 8 * 1024 * 1024
+PLAYLIST_COVER_MAX_PIXELS = 16_000_000
 WEBAPP_HOST = os.getenv("WEBAPP_HOST", "127.0.0.1")
 WEBAPP_PORT = int(os.getenv("WEBAPP_PORT", "8091"))
 WEBAPP_URL = os.getenv("WEBAPP_URL", "").strip()
@@ -5139,6 +5142,112 @@ async def web_playlists_add(request: web.Request) -> web.Response:
     return _json_error("Плейлист не найден.", 404)
 
 
+async def web_playlist_cover_upload(request: web.Request) -> web.Response:
+    session = _session_user(request)
+    if session is None:
+        return _json_error("Войдите через Telegram.", 401)
+    if Image is None:
+        return _json_error("Загрузка обложек временно недоступна: на сервере не установлен Pillow.", 503)
+    try:
+        user_id = int(session.get("id"))
+    except (TypeError, ValueError):
+        return _json_error("Неверная сессия.", 401)
+    if _rate_limited(request, "playlist-cover", 8):
+        return _json_error("Слишком много загрузок. Попробуйте позже.", 429)
+
+    reader = await request.multipart()
+    playlist_id = ""
+    payload = bytearray()
+    found_file = False
+    while True:
+        part = await reader.next()
+        if part is None:
+            break
+        if part.name == "playlist":
+            playlist_id = (await part.text())[:80]
+        elif part.name == "file":
+            found_file = True
+            declared = (part.headers.get("Content-Type") or "").lower().split(";", 1)[0].strip()
+            if declared not in {"image/jpeg", "image/png", "image/webp"}:
+                return _json_error("Разрешены только JPEG, PNG и WebP.", 415)
+            while True:
+                chunk = await part.read_chunk(size=64 * 1024)
+                if not chunk:
+                    break
+                payload.extend(chunk)
+                if len(payload) > PLAYLIST_COVER_MAX_BYTES:
+                    return _json_error("Файл слишком большой. Максимум 8 МБ.", 413)
+    if not found_file or not payload or not playlist_id:
+        return _json_error("Выберите изображение и плейлист.", 400)
+
+    user = _get_mp3ier_user(user_id) or _mp3ier_defaults()
+    playlist = next((p for p in user.get("playlists", []) if str(p.get("id")) == playlist_id), None)
+    if playlist is None:
+        return _json_error("Плейлист не найден.", 404)
+
+    try:
+        with Image.open(io.BytesIO(payload)) as source:
+            if source.format not in {"JPEG", "PNG", "WEBP"}:
+                return _json_error("Формат изображения не поддерживается.", 415)
+            if source.width < 64 or source.height < 64 or source.width * source.height > PLAYLIST_COVER_MAX_PIXELS:
+                return _json_error("Недопустимые размеры изображения.", 413)
+            source.verify()
+        with Image.open(io.BytesIO(payload)) as source:
+            source.load()
+            image = source.convert("RGB")
+            image.thumbnail((1600, 1600), Image.Resampling.LANCZOS)
+            out = io.BytesIO()
+            image.save(out, format="WEBP", quality=88, method=5)
+            clean_image = out.getvalue()
+    except (UnidentifiedImageError, OSError, ValueError, Image.DecompressionBombError):
+        return _json_error("Файл повреждён или не является изображением.", 415)
+
+    PLAYLIST_COVER_DIR.mkdir(mode=0o700, parents=True, exist_ok=True)
+    user_dir = PLAYLIST_COVER_DIR / str(user_id)
+    user_dir.mkdir(mode=0o700, parents=True, exist_ok=True)
+    filename = secrets.token_hex(16) + ".webp"
+    target = user_dir / filename
+    try:
+        target.write_bytes(clean_image)
+        target.chmod(0o600)
+    except OSError:
+        return _json_error("Не удалось сохранить обложку.", 500)
+
+    old_cover = str(playlist.get("cover") or "")
+    playlist["cover"] = f"/api/playlist-cover/{user_id}/{filename}"
+    _save_mp3ier_user(user_id, user.get("name", ""), user.get("username", ""),
+                      user.get("avatar", ""), user.get("seconds", 0),
+                      user.get("likes", []), user.get("playlists", []),
+                      user.get("history", []))
+    if old_cover.startswith(f"/api/playlist-cover/{user_id}/"):
+        old_name = old_cover.rsplit("/", 1)[-1]
+        if re.fullmatch(r"[a-f0-9]{32}\\.webp", old_name):
+            (user_dir / old_name).unlink(missing_ok=True)
+    return web.json_response({"ok": True, "cover": playlist["cover"]})
+
+
+async def web_playlist_cover(request: web.Request) -> web.Response:
+    session = _session_user(request)
+    if session is None:
+        return web.Response(status=401, text="Unauthorized")
+    try:
+        user_id = int(session.get("id"))
+        requested_user = int(request.match_info.get("user_id", ""))
+    except (TypeError, ValueError):
+        return web.Response(status=404, text="Not found")
+    filename = request.match_info.get("filename", "")
+    if requested_user != user_id or not re.fullmatch(r"[a-f0-9]{32}\\.webp", filename):
+        return web.Response(status=404, text="Not found")
+    path = PLAYLIST_COVER_DIR / str(user_id) / filename
+    if not path.is_file():
+        return web.Response(status=404, text="Not found")
+    return web.FileResponse(path, headers={
+        "Content-Type": "image/webp",
+        "Cache-Control": "private, max-age=86400",
+        "X-Content-Type-Options": "nosniff",
+    })
+
+
 async def web_prepare(request: web.Request) -> web.Response:
     if _session_user(request) is None:
         return _json_error("Войдите через Telegram, чтобы слушать музыку.", 401)
@@ -5840,7 +5949,7 @@ async def web_font(request: web.Request) -> web.StreamResponse:
 
 
 def create_web_app() -> web.Application:
-    app = web.Application(client_max_size=512 * 1024)
+    app = web.Application(client_max_size=PLAYLIST_COVER_MAX_BYTES + 256 * 1024)
     app.on_response_prepare.append(_security_headers)
     app.router.add_get("/", web_index)
     app.router.add_get("/index.html", web_index)
@@ -5867,6 +5976,8 @@ def create_web_app() -> web.Application:
     app.router.add_get("/api/leaderboard", web_leaderboard)
     app.router.add_post("/api/playlists", web_playlists)
     app.router.add_post("/api/playlists/add", web_playlists_add)
+    app.router.add_post("/api/playlists/cover", web_playlist_cover_upload)
+    app.router.add_get("/api/playlist-cover/{user_id}/{filename}", web_playlist_cover)
     app.router.add_get("/api/profile/avatar", web_profile_avatar)
     app.router.add_get("/api/auth/session", web_auth_session)
     app.router.add_post("/api/auth/webapp", web_auth_webapp)
