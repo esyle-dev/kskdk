@@ -525,3 +525,9 @@ button{max-width:100%}
 .playlist-hero-copy p{font-size:13px;color:var(--text-secondary);margin:0}
 .playlist-hero-copy .btn{margin-top:4px}
 @media(max-width:390px){.playlist-hero-content{gap:12px;padding:15px}.playlist-cover-large{width:92px;height:92px;flex-basis:92px}.playlist-hero-copy h2{font-size:18px}}
+
+/* Increase Lottie line weight without changing animation geometry. */
+.icon-lottie svg path[stroke]:not([stroke="none"]),
+.icon-lottie svg line[stroke],
+.icon-lottie svg polyline[stroke],
+.icon-lottie svg circle[stroke]{stroke-width:2.5!important;stroke-linecap:round;stroke-linejoin:round}
