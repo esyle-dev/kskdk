@@ -1029,8 +1029,7 @@ function renderSettingsProfile() {
 
 function applySettings() {
   document.documentElement.dataset.theme = state.settings.theme;
-  const heroCrystal = $('heroCrystalImage');
-  if (heroCrystal) heroCrystal.src = state.settings.theme === 'light' ? 'assets/black.PNG' : 'assets/white.PNG';
+  renderCrystalMesh();
   document.documentElement.style.colorScheme = state.settings.theme;
   document.body.classList.toggle('no-anim', !state.settings.anim);
   document.body.classList.toggle('no-progress', !state.settings.progress);
@@ -2161,54 +2160,102 @@ setInterval(() => {
   }
 }, 15000);
 
+function renderCrystalMesh(rotationX = 0, rotationY = 0) {
+  const canvas = $('heroCrystalMesh');
+  if (!canvas) return;
+  const ctx = canvas.getContext('2d');
+  if (!ctx) return;
+  const size = canvas.width;
+  const center = size / 2;
+  const dark = document.documentElement.dataset.theme !== 'light';
+  const vertices = [[0, 1.28, 0], [0, -1.28, 0]];
+  for (let i = 0; i < 8; i++) {
+    const a = (Math.PI * 2 * i / 8) + Math.PI / 8;
+    vertices.push([Math.cos(a) * 0.94, Math.sin(i * 2.399) * 0.10, Math.sin(a) * 0.94]);
+  }
+  const faces = [];
+  for (let i = 0; i < 8; i++) {
+    const a = 2 + i, b = 2 + ((i + 1) % 8);
+    faces.push([0, a, b], [1, b, a]);
+  }
+  const sx = Math.sin(rotationX), cx = Math.cos(rotationX);
+  const sy = Math.sin(rotationY), cy = Math.cos(rotationY);
+  const projected = vertices.map(([x, y, z]) => {
+    const y1 = y * cx - z * sx;
+    const z1 = y * sx + z * cx;
+    const x2 = x * cy + z1 * sy;
+    const z2 = -x * sy + z1 * cy;
+    const perspective = 3.35 / (3.7 - z2);
+    return { x: center + x2 * perspective * 74, y: center - y1 * perspective * 74, z: z2 };
+  });
+  const rendered = faces.map((face) => {
+    const [a, b, c] = face.map((n) => projected[n]);
+    const ux = b.x - a.x, uy = b.y - a.y, uz = b.z - a.z;
+    const vx = c.x - a.x, vy = c.y - a.y, vz = c.z - a.z;
+    let nx = uy * vz - uz * vy, ny = uz * vx - ux * vz, nz = ux * vy - uy * vx;
+    const length = Math.hypot(nx, ny, nz) || 1;
+    nx /= length; ny /= length; nz /= length;
+    const light = Math.max(0, nx * -0.35 + ny * 0.55 + nz * 0.76);
+    return { points: [a, b, c], depth: (a.z + b.z + c.z) / 3, light };
+  }).sort((a, b) => a.depth - b.depth);
+  ctx.clearRect(0, 0, size, size);
+  ctx.save();
+  ctx.lineJoin = 'round';
+  for (const face of rendered) {
+    const [a, b, c] = face.points;
+    const glow = Math.round(75 + face.light * 150);
+    const gradient = ctx.createLinearGradient(a.x, a.y, c.x, c.y);
+    if (dark) {
+      gradient.addColorStop(0, 'rgba(230,250,255,' + (0.62 + face.light * 0.30) + ')');
+      gradient.addColorStop(0.52, 'rgba(74,' + glow + ',230,0.88)');
+      gradient.addColorStop(1, 'rgba(18,70,145,0.92)');
+    } else {
+      gradient.addColorStop(0, 'rgba(255,255,255,0.98)');
+      gradient.addColorStop(0.55, 'rgba(' + glow + ',' + (glow + 8) + ',' + (glow + 18) + ',0.96)');
+      gradient.addColorStop(1, 'rgba(65,91,125,0.92)');
+    }
+    ctx.beginPath();
+    ctx.moveTo(a.x, a.y); ctx.lineTo(b.x, b.y); ctx.lineTo(c.x, c.y); ctx.closePath();
+    ctx.fillStyle = gradient;
+    ctx.fill();
+    ctx.strokeStyle = dark ? 'rgba(220,248,255,0.68)' : 'rgba(255,255,255,0.92)';
+    ctx.lineWidth = 1.35;
+    ctx.stroke();
+  }
+  ctx.restore();
+}
+
 function setupCrystalControl() {
   const wrap = qs('.crystal-wrap');
   if (!wrap || wrap.dataset.dragReady === '1') return;
   wrap.dataset.dragReady = '1';
-  let x = 0, y = 0, vx = 0, vy = 0, active = false, raf = 0, lastX = 0, lastY = 0;
-  const render = () => {
-    wrap.style.transform = 'perspective(720px) rotateX(' + x.toFixed(2) + 'deg) rotateY(' + y.toFixed(2) + 'deg)';
-  };
-  const stop = () => {
-    if (raf) cancelAnimationFrame(raf);
-    raf = 0;
-  };
+  let x = -0.12, y = 0, vx = 0, vy = 0, active = false, raf = 0, lastX = 0, lastY = 0;
+  const render = () => renderCrystalMesh(x, y);
+  const stop = () => { if (raf) cancelAnimationFrame(raf); raf = 0; };
   const inertia = () => {
     if (active) return;
-    x += vx;
-    y += vy;
-    vx *= 0.94;
-    vy *= 0.94;
+    x += vx; y += vy; vx *= 0.94; vy *= 0.94;
     render();
-    if (Math.abs(vx) + Math.abs(vy) > 0.08) raf = requestAnimationFrame(inertia);
+    if (Math.abs(vx) + Math.abs(vy) > 0.0015) raf = requestAnimationFrame(inertia);
     else { vx = 0; vy = 0; raf = 0; }
   };
   wrap.addEventListener('pointerdown', (event) => {
-    active = true;
-    stop();
-    vx = 0;
-    vy = 0;
-    lastX = event.clientX;
-    lastY = event.clientY;
+    active = true; stop(); vx = 0; vy = 0;
+    lastX = event.clientX; lastY = event.clientY;
     wrap.classList.add('dragging');
     try { wrap.setPointerCapture(event.pointerId); } catch {}
   });
   wrap.addEventListener('pointermove', (event) => {
     if (!active) return;
-    const dx = event.clientX - lastX;
-    const dy = event.clientY - lastY;
-    lastX = event.clientX;
-    lastY = event.clientY;
-    y += dx * 0.72;
-    x = Math.max(-65, Math.min(65, x - dy * 0.72));
-    vx = dx * 0.72;
-    vy = -dy * 0.72;
+    const dx = event.clientX - lastX, dy = event.clientY - lastY;
+    lastX = event.clientX; lastY = event.clientY;
+    y += dx * 0.012; x = Math.max(-1.25, Math.min(1.25, x - dy * 0.012));
+    vx = dx * 0.0007; vy = -dy * 0.0007;
     render();
   });
   const release = () => {
     if (!active) return;
-    active = false;
-    wrap.classList.remove('dragging');
+    active = false; wrap.classList.remove('dragging');
     raf = requestAnimationFrame(inertia);
   };
   wrap.addEventListener('pointerup', release);
