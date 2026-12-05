@@ -931,7 +931,7 @@ function renderPlaylistDetail() {
   if (!playlist) { state.libPlaylist = null; renderPlaylistList(); return; }
   const tracks = registerList(playlist.tracks || []);
   state.lists.playlist = tracks;
-  const totalSeconds = tracks.reduce((sum, t) => sum + Math.max(0, Number(t.dur || t.duration || 0)), 0);
+  const totalSeconds = tracks.reduce((sum, t) => sum + trackSeconds(t), 0);
   const coverStyle = playlist.cover ? ' style="background-image:url(&quot;' + escAttr(playlist.cover) + '&quot;)"' : '';
   const hero = '<section class="playlist-hero">' +
     '<div class="playlist-hero-bg"' + coverStyle + '></div><div class="playlist-hero-content">' +
