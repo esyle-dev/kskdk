@@ -4030,13 +4030,6 @@ def _download_sync(track: dict, dst: Path, refresh: bool = False) -> None:
             url = provider.resolve_stream(track)
     if not url:
         raise MusicError("нет ссылки на поток")
-    alt = _fast_alt_sync(track)
-    if alt is not None:
-        try:
-            _download_sync(alt, dst, refresh=False)
-            return
-        except Exception as e:
-            log.info("fast alt download failed: %s", e)
     if track.get("provider") == "youtube":
         _ytdlp_download(url, dst)
         return
@@ -4103,15 +4096,43 @@ def _cover_sync(track: dict, size: str = "480x480", timeout: float = 20) -> byte
 
 
 async def download_track(track: dict, dst: Path) -> None:
-    """Скачиваем MP3. Ссылка могла истечь — резолвим заново и пробуем ещё раз."""
+    """Сначала скачиваем именно выбранный источник; альтернативу пробуем только при сбое."""
+    dst.parent.mkdir(parents=True, exist_ok=True)
     try:
         await asyncio.to_thread(_download_sync, track, dst)
         if dst.exists() and dst.stat().st_size > 1024:
             return
+        raise RuntimeError("пустой файл после скачивания")
     except Exception as e:
-        log.info("download failed for %s: %s", track.get("key") or track.get("id"), e)
-    await asyncio.to_thread(_download_sync, track, dst, True)
+        log.info("primary download failed for %s: %s", track.get("key") or track.get("id"), e)
+        dst.unlink(missing_ok=True)
+
+    # Ранее Dydki-подмена искалась и скачивалась ДО исходного источника.
+    # Это задерживало загрузку и могло отдавать не тот ремикс/версию.
+    try:
+        alt = await asyncio.to_thread(_fast_alt_sync, track)
+    except Exception as e:
+        log.info("fast alt lookup failed: %s", e)
+        alt = None
+    if alt is not None:
+        try:
+            await asyncio.to_thread(_download_sync, alt, dst)
+            if dst.exists() and dst.stat().st_size > 1024:
+                log.info("download fallback used Dydki for %s", track.get("key") or track.get("id"))
+                return
+            raise RuntimeError("пустой альтернативный файл")
+        except Exception as e:
+            log.info("fast alt download failed: %s", e)
+            dst.unlink(missing_ok=True)
+
+    # Последняя попытка: обновить истёкшую ссылку у исходного провайдера.
+    try:
+        await asyncio.to_thread(_download_sync, track, dst, True)
+    except Exception:
+        dst.unlink(missing_ok=True)
+        raise
     if not (dst.exists() and dst.stat().st_size > 1024):
+        dst.unlink(missing_ok=True)
         raise RuntimeError("не удалось скачать трек")
 
 
