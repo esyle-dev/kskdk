@@ -149,7 +149,7 @@ STREAM_CACHE_DIR = Path(os.getenv("YM_STREAM_CACHE_DIR", str(BASE_DIR / "stream_
 STREAM_CACHE_TTL = int(os.getenv("YM_STREAM_CACHE_TTL", "604800"))
 _YT_DIRECT_CACHE: dict[str, tuple[str, float]] = {}
 _YT_DIRECT_TTL = int(os.getenv("YM_YT_DIRECT_TTL", "3600"))
-WEB_RESULTS_LIMIT = int(os.getenv("AUDIUS_WEB_RESULTS", os.getenv("YM_WEB_RESULTS", "20")))
+WEB_RESULTS_LIMIT = int(os.getenv("AUDIUS_WEB_RESULTS", os.getenv("YM_WEB_RESULTS", "50")))
 WEBAPP_SESSION_SECRET = os.getenv("WEBAPP_SESSION_SECRET", "").strip()
 WEBAPP_SESSION_COOKIE = "ymusic_session"
 WEBAPP_SESSION_TTL = 30 * 24 * 60 * 60
@@ -589,6 +589,10 @@ TOP_CACHE: dict[str, tuple] = {}
 TOP_CACHE_TTL = 60
 LINK_CACHE: dict[str, tuple] = {}
 LINK_CACHE_TTL = 600
+TRACK_META_CACHE: dict[str, tuple[dict, float]] = {}
+TRACK_META_LOCKS: dict[str, asyncio.Lock] = {}
+TRACK_META_TTL = 8.0
+_SEARCH_INFLIGHT: dict[tuple[str, int], asyncio.Task] = {}
 _CAPS = 512
 
 
@@ -2255,23 +2259,82 @@ class YandexMusicClient:
             raise ProviderError(f"Yandex Music: некорректный JSON: {e}") from e
 
     def search(self, query: str, limit: int = 10) -> list[dict]:
-        """Поиск через yandex_music: библиотека сама ходит в /search и отдаёт Track."""
+        """Поиск треков: объединяем выдачу библиотеки и REST, если первая неполная."""
+        target = max(1, min(limit, 50))
+
         def run(client):
             result = client.search(query, type_="track")
             tracks = result.tracks.results if result and result.tracks else []
             return list(tracks or [])
 
+        raw_tracks = []
         try:
             raw_tracks = self._library_call(run)
         except Exception as exc:
             log.warning("Yandex library search failed, fallback to REST: %s", exc)
-            payload = self._request("/search", {
+
+        # yandex_music иногда возвращает только первую короткую порцию.
+        # REST API позволяет запросить до 50 результатов; дополняем, а не заменяем.
+        if len(raw_tracks) < target:
+            try:
+                payload = self._request("/search", {
+                    "text": query,
+                    "type": "track",
+                    "page": 0,
+                    "page-size": target,
+                })
+                rest_tracks = (((payload.get("result") or {}).get("tracks") or {}).get("results") or [])
+                known = {
+                    str(getattr(item, "id", None) or (item.get("id") if isinstance(item, dict) else ""))
+                    for item in raw_tracks
+                }
+                raw_tracks.extend(
+                    item for item in rest_tracks
+                    if str(item.get("id") or "") not in known
+                )
+            except Exception as exc:
+                log.info("Yandex REST search supplement failed: %s", exc)
+
+        # Если запрос совпадает с именем артиста, дополняем обычный поиск его каталогом.
+        # Не используем нечёткие совпадения: это защищает поиск трека от чужих дискографий.
+        artist_catalog: list[dict] = []
+        try:
+            artist_payload = self._request("/search", {
                 "text": query,
-                "type": "track",
+                "type": "artist",
                 "page": 0,
-                "page-size": max(1, min(limit, 50)),
+                "page-size": 5,
             })
-            raw_tracks = (((payload.get("result") or {}).get("tracks") or {}).get("results") or [])
+            artist_rows = (((artist_payload.get("result") or {}).get("artists") or {}).get("results") or [])
+            query_norm = _norm_text(query)
+            exact_artists = [
+                artist for artist in artist_rows
+                if isinstance(artist, dict)
+                and artist.get("id") is not None
+                and _norm_text(artist.get("name") or "") == query_norm
+            ][:1]
+            for artist in exact_artists:
+                artist_id = str(artist["id"])
+                for page in range(2):
+                    catalog = self._request(
+                        f"/artists/{artist_id}/tracks",
+                        {"page": page, "page-size": 50},
+                    )
+                    catalog_rows = ((catalog.get("result") or {}).get("tracks") or [])
+                    if not catalog_rows:
+                        break
+                    for item in catalog_rows:
+                        raw = item.get("track") if isinstance(item, dict) and isinstance(item.get("track"), dict) else item
+                        if isinstance(raw, dict) and raw.get("id"):
+                            artist_catalog.append(raw)
+                    pager = (catalog.get("result") or {}).get("pager") or {}
+                    total = int(pager.get("total") or 0)
+                    if total and (page + 1) * 50 >= total:
+                        break
+        except Exception as exc:
+            log.info("Yandex artist catalog search failed: %s", exc)
+        if artist_catalog:
+            raw_tracks = artist_catalog + raw_tracks
 
         out: list[dict] = []
         seen: set[str] = set()
@@ -2284,7 +2347,7 @@ class YandexMusicClient:
                 continue
             seen.add(key)
             out.append(track)
-            if len(out) >= max(limit, 20):
+            if len(out) >= target:
                 break
         return out
 
@@ -3720,12 +3783,34 @@ def _merge_organism(collected: list[dict], query: str, limit: int) -> list[dict]
     return out
 
 
+async def _search_all_shared(query: str, limit: int) -> list[dict]:
+    """Объединяет одновременные одинаковые поиски в одну задачу."""
+    normalized = " ".join(str(query).casefold().split())
+    key = (normalized, int(limit))
+    task = _SEARCH_INFLIGHT.get(key)
+    if task is None:
+        task = asyncio.create_task(search_all(query, limit))
+        _SEARCH_INFLIGHT[key] = task
+
+        def cleanup(done):
+            if _SEARCH_INFLIGHT.get(key) is done:
+                _SEARCH_INFLIGHT.pop(key, None)
+            if not done.cancelled():
+                try:
+                    done.exception()
+                except Exception:
+                    pass
+
+        task.add_done_callback(cleanup)
+    return await asyncio.shield(task)
+
+
 async def search_all(query: str, limit: int = RESULTS_LIMIT) -> list[dict]:
     """«Организм» поиска: параллельно опрашивает источники, сливает и ранжирует."""
     providers = list(PROVIDERS.values())
     if not providers:
         return []
-    per = max(8, min(limit, 20))
+    per = max(12, min(limit, 50))
     hard = max(2.0, ORGANISM_HARD_DEADLINE)
     soft = max(0.5, min(ORGANISM_SOFT_DEADLINE, hard))
 
@@ -3756,7 +3841,8 @@ async def search_all(query: str, limit: int = RESULTS_LIMIT) -> list[dict]:
     _take(done)
 
     playable = sum(1 for t in collected if t.get("playable", True))
-    need = max(6, min(limit, 12))
+    # Mini App needs a wider candidate pool; bot/inline retain short waits via smaller limits.
+    need = max(6, min(limit, 40))
     if playable < need and pending:
         deadline = time.monotonic() + max(0.1, hard - soft)
         while pending and playable < need:
@@ -4120,7 +4206,7 @@ async def get_thumbnail(track: dict, dst: Path) -> Path | None:
 
 
 async def fetch_track_obj(row: dict) -> dict | None:
-    """Строка БД -> свежие данные трека у его провайдера."""
+    """Строка БД -> короткий кэш метаданных провайдера."""
     key = str(row.get("track_id") or "")
     if not key:
         return None
@@ -4128,10 +4214,44 @@ async def fetch_track_obj(row: dict) -> dict | None:
     provider = PROVIDERS.get(provider_name)
     if provider is None:
         return None
-    get_for_row = getattr(provider, "get_track_for_row", None)
-    if get_for_row is not None:
-        return await asyncio.to_thread(get_for_row, native_id, row)
-    return await asyncio.to_thread(provider.get_track, native_id)
+
+    cache_key = f"{key}:{row.get('id', '')}"
+    now = time.monotonic()
+    cached = TRACK_META_CACHE.get(cache_key)
+    if cached and now - cached[1] < TRACK_META_TTL:
+        return dict(cached[0])
+
+    if len(TRACK_META_LOCKS) > _CAPS:
+        for old_key, old_lock in list(TRACK_META_LOCKS.items()):
+            if old_key != cache_key and not old_lock.locked():
+                TRACK_META_LOCKS.pop(old_key, None)
+            if len(TRACK_META_LOCKS) <= _CAPS:
+                break
+
+    lock = TRACK_META_LOCKS.setdefault(cache_key, asyncio.Lock())
+    async with lock:
+        now = time.monotonic()
+        cached = TRACK_META_CACHE.get(cache_key)
+        if cached and now - cached[1] < TRACK_META_TTL:
+            return dict(cached[0])
+
+        get_for_row = getattr(provider, "get_track_for_row", None)
+        if get_for_row is not None:
+            track = await asyncio.to_thread(get_for_row, native_id, row)
+        else:
+            track = await asyncio.to_thread(provider.get_track, native_id)
+        if track is None:
+            return None
+
+        TRACK_META_CACHE[cache_key] = (dict(track), time.monotonic())
+        if len(TRACK_META_CACHE) > _CAPS:
+            cutoff = time.monotonic() - TRACK_META_TTL
+            for cache_key_old, (_, ts) in list(TRACK_META_CACHE.items()):
+                if ts < cutoff:
+                    TRACK_META_CACHE.pop(cache_key_old, None)
+            if len(TRACK_META_CACHE) > _CAPS:
+                TRACK_META_CACHE.clear()
+        return dict(track)
 
 
 async def send_track_audio(bot: Bot, chat_id: int, row: dict, track=None, reply_to: int | None = None) -> bool:
@@ -4171,11 +4291,17 @@ async def send_track_audio(bot: Bot, chat_id: int, row: dict, track=None, reply_
     audio_path = tmpdir / f"{name}.mp3"
     thumb_path = tmpdir / "cover.jpg"
     try:
-        await download_track(track, audio_path)
+        download_result, thumb_result = await asyncio.gather(
+            download_track(track, audio_path),
+            get_thumbnail(track, thumb_path),
+            return_exceptions=True,
+        )
+        if isinstance(download_result, BaseException):
+            raise download_result
+        thumb = None if isinstance(thumb_result, BaseException) else thumb_result
         if audio_path.stat().st_size > BOT_API_MAX:
             log.warning("трек id=%s больше 50 МБ", row["id"])
             return False
-        thumb = await get_thumbnail(track, thumb_path)
         msg = await bot.send_audio(
             chat_id=chat_id,
             audio=FSInputFile(audio_path, filename=f"{name}.mp3"),
@@ -4631,12 +4757,13 @@ async def web_search(request: web.Request) -> web.Response:
     if not query:
         return _json_error("Введите название трека или исполнителя.", 400)
 
-    cached = _cache_get(WEB_SEARCH_CACHE, query.lower(), SEARCH_CACHE_TTL)
+    cache_key = " ".join(query.casefold().split())
+    cached = _cache_get(WEB_SEARCH_CACHE, cache_key, SEARCH_CACHE_TTL)
     if cached is not None:
         return web.json_response(cached)
 
     try:
-        tracks = await search_all(query, WEB_RESULTS_LIMIT)
+        tracks = await _search_all_shared(query, WEB_RESULTS_LIMIT)
     except AudiusAuthError:
         return _json_error("Ключ Audius API недействителен.", 502)
     except Exception:
@@ -4654,7 +4781,7 @@ async def web_search(request: web.Request) -> web.Response:
     else:
         payload = {"query": query, "results": [], "misspell": None, "total": 0}
 
-    _cache_put(WEB_SEARCH_CACHE, query.lower(), payload, SEARCH_CACHE_TTL)
+    _cache_put(WEB_SEARCH_CACHE, cache_key, payload, SEARCH_CACHE_TTL)
     return web.json_response(payload)
 
 
@@ -5404,6 +5531,14 @@ async def _stream_youtube_growing(request, track, row_id, cache_path):
         shutil.rmtree(tmpdir, ignore_errors=True)
 
 
+def _next_stream_chunk(iterator):
+    """Читает очередной блок requests-потока; вызывается через to_thread."""
+    try:
+        return next(iterator)
+    except StopIteration:
+        return None
+
+
 async def web_stream(request: web.Request) -> web.StreamResponse:
     session = _session_user(request)
     if session is None:
@@ -5510,7 +5645,17 @@ async def web_stream(request: web.Request) -> web.StreamResponse:
         ctype = (upstream.headers.get("Content-Type") or "").lower()
         if "audio" not in ctype:
             ctype = "audio/mpeg"
-        cacheable = full_request
+        # Не сохраняем частичный upstream-ответ как полный MP3.
+        cacheable = (
+            full_request
+            and upstream.status_code == 200
+            and not upstream.headers.get("Content-Range")
+        )
+        upstream_length = upstream.headers.get("Content-Length")
+        try:
+            expected_length = int(upstream_length) if upstream_length else None
+        except (TypeError, ValueError):
+            expected_length = None
         headers = {
             "Content-Type": ctype,
             "Accept-Ranges": "bytes",
@@ -5539,7 +5684,11 @@ async def web_stream(request: web.Request) -> web.StreamResponse:
         response = web.StreamResponse(status=upstream.status_code, headers=headers)
         try:
             await response.prepare(request)
-            for chunk in upstream.iter_content(256 * 1024):
+            chunk_iterator = iter(upstream.iter_content(256 * 1024))
+            while True:
+                chunk = await asyncio.to_thread(_next_stream_chunk, chunk_iterator)
+                if chunk is None:
+                    break
                 if not chunk:
                     continue
                 if temp_file is not None:
@@ -5550,8 +5699,15 @@ async def web_stream(request: web.Request) -> web.StreamResponse:
                 temp_file.close()
                 temp_file = None
                 if temp_path is not None and temp_path.stat().st_size > 1024:
-                    os.replace(temp_path, cache_path)
-                    temp_path = None
+                    actual_length = temp_path.stat().st_size
+                    if expected_length is None or actual_length == expected_length:
+                        os.replace(temp_path, cache_path)
+                        temp_path = None
+                    else:
+                        log.warning(
+                            "Mini App: incomplete stream cache id=%s expected=%s actual=%s",
+                            row_id, expected_length, actual_length,
+                        )
         except (ConnectionResetError, BrokenPipeError):
             pass
         finally:
@@ -6211,19 +6367,20 @@ async def on_inline(q: InlineQuery) -> None:
         return await q.answer([], cache_time=1, switch_pm_text="Сервис поднимается…", switch_pm_parameter="ok")
 
     # --- Поиск с кэшем выдачи ---
-    cached = _cache_get(SEARCH_CACHE, query.lower(), SEARCH_CACHE_TTL)
+    cache_key = f"{INLINE_LIMIT}:" + " ".join(query.casefold().split())
+    cached = _cache_get(SEARCH_CACHE, cache_key, SEARCH_CACHE_TTL)
     if cached is not None:
         tracks = cached
     else:
         try:
-            tracks = await search_all(query, INLINE_LIMIT)
+            tracks = await _search_all_shared(query, INLINE_LIMIT)
         except Exception as e:
             log.warning("inline search failed: %s", e)
             return await q.answer(
                 [], cache_time=5,
                 switch_pm_text="🤕 Такое даже Бетховен бы не сочинил..", switch_pm_parameter="miss",
             )
-        _cache_put(SEARCH_CACHE, query.lower(), tracks, SEARCH_CACHE_TTL)
+        _cache_put(SEARCH_CACHE, cache_key, tracks, SEARCH_CACHE_TTL)
 
     if not tracks:
         return await q.answer(
@@ -6342,8 +6499,12 @@ async def on_query(msg: Message) -> None:
     status = await msg.answer(f"{E('search')} Ищу <i>{html.escape(query[:120])}</i>…")
     await msg.bot.send_chat_action(msg.chat.id, ChatAction.TYPING)
 
+    cache_key = f"{RESULTS_LIMIT}:" + " ".join(query.casefold().split())
+    tracks = _cache_get(SEARCH_CACHE, cache_key, SEARCH_CACHE_TTL)
     try:
-        tracks = await search_all(query, RESULTS_LIMIT)
+        if tracks is None:
+            tracks = await _search_all_shared(query, RESULTS_LIMIT)
+            _cache_put(SEARCH_CACHE, cache_key, tracks, SEARCH_CACHE_TTL)
     except AudiusAuthError:
         return await status.edit_text(f"{E('cross')} <b>Ключ Audius API недействителен</b>")
     except Exception as e:

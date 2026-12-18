@@ -79,7 +79,7 @@ const state = {
 };
 
 const audio = new Audio();
-audio.preload = 'metadata';
+audio.preload = 'auto';
 let repeatOneEnabled = LS.get('repeat-one', '0') === '1';
 audio.loop = repeatOneEnabled;
 
@@ -794,7 +794,7 @@ async function performSearch(query, { remember = true } = {}) {
     const list = registerList(Array.isArray(r) ? r : (r && Array.isArray(r.results) ? r.results : []));
     state.lists.search = list;
     if (list.length) {
-      if (results) { results.hidden = false; results.innerHTML = list.map((t, i) => trackRow(t, 'search', i)).join(''); }
+      if (results) { results.hidden = false; results.innerHTML = '<div class="search-meta" role="status">Показано треков: ' + list.length + '</div>' + list.map((t, i) => trackRow(t, 'search', i)).join(''); }
       if (empty) empty.hidden = true;
       if (remember) addRecentSearch(q);
     } else {
@@ -1927,7 +1927,7 @@ function onSearchInput(event) {
   if ($('searchClear')) $('searchClear').hidden = !value;
   clearTimeout(state.searchTimer);
   if (!value) { resetSearch(); return; }
-  state.searchTimer = setTimeout(() => performSearch(value), 380);
+  state.searchTimer = setTimeout(() => performSearch(value), 240);
 }
 
 function onSeek(event) {
