@@ -1,0 +1,26 @@
+name: Website checks
+on:
+  push:
+    branches: [website]
+    paths:
+      - "website/**"
+      - ".github/workflows/website-checks.yml"
+  pull_request:
+    paths:
+      - "website/**"
+      - ".github/workflows/website-checks.yml"
+jobs:
+  validate:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: "22"
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.x"
+      - name: Check JavaScript syntax
+        run: node --check website/site.js
+      - name: Audit HTML and local assets
+        run: python website/checks.py
