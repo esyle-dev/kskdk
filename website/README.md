@@ -8,7 +8,13 @@ This directory contains the independent browser website. It is intentionally sep
 - Music search via the existing `/api/search` endpoint.
 - Telegram-based sign-in via `/api/auth/start` and `/api/auth/poll`.
 - MP3 preparation/download via `/api/prepare`.
-- Browser playback controls.
+- Browser playback controls and MP3 downloads.
+- Trending tracks from `/api/trending`.
+- Personal library: favorites, listening history, and playlists.
+- Playlist creation, track management, and custom cover uploads.
+- Lyrics lookup through `/api/lyrics`.
+- Personalized Yandex Music Wave through `/api/wave` (requires an available Yandex account in the bot).
+- Listening-time and history reporting through `/api/listen`.
 - No changes to the existing Mini App routes or assets.
 
 ## Deployment model
@@ -21,6 +27,6 @@ The Telegram login flow relies on the existing backend session cookie and bot lo
 
 - Confirm the final hostname for this separate site.
 - Add final Privacy Policy and Terms text (the current links are placeholders until reviewed).
-- Test Telegram auth, search, playback, and download through the reverse proxy.
+- Test Telegram auth, search, playback, download, trending, lyrics, Wave, favorites, playlist cover upload, and listening history through the reverse proxy.
 - Add the configured Yandex Metrica counter ID and SEO sitemap/robots metadata.
 - Verify that the reference site's detailed page structure and animations are represented; the original `app.humy.xyz` was not accessible to automated inspection during this initial scaffold.
