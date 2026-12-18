@@ -794,7 +794,7 @@ async function performSearch(query, { remember = true } = {}) {
     const list = registerList(Array.isArray(r) ? r : (r && Array.isArray(r.results) ? r.results : []));
     state.lists.search = list;
     if (list.length) {
-      if (results) { results.hidden = false; results.innerHTML = '<div class="search-meta" role="status">Найдено треков: ' + list.length + '</div>' + list.map((t, i) => trackRow(t, 'search', i)).join(''); }
+      if (results) { results.hidden = false; results.innerHTML = '<div class="search-meta" role="status">Показано треков: ' + list.length + '</div>' + list.map((t, i) => trackRow(t, 'search', i)).join(''); }
       if (empty) empty.hidden = true;
       if (remember) addRecentSearch(q);
     } else {
