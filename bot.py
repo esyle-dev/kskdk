@@ -2259,23 +2259,41 @@ class YandexMusicClient:
             raise ProviderError(f"Yandex Music: некорректный JSON: {e}") from e
 
     def search(self, query: str, limit: int = 10) -> list[dict]:
-        """Поиск через yandex_music: библиотека сама ходит в /search и отдаёт Track."""
+        """Поиск треков: объединяем выдачу библиотеки и REST, если первая неполная."""
+        target = max(1, min(limit, 50))
+
         def run(client):
             result = client.search(query, type_="track")
             tracks = result.tracks.results if result and result.tracks else []
             return list(tracks or [])
 
+        raw_tracks = []
         try:
             raw_tracks = self._library_call(run)
         except Exception as exc:
             log.warning("Yandex library search failed, fallback to REST: %s", exc)
-            payload = self._request("/search", {
-                "text": query,
-                "type": "track",
-                "page": 0,
-                "page-size": max(1, min(limit, 50)),
-            })
-            raw_tracks = (((payload.get("result") or {}).get("tracks") or {}).get("results") or [])
+
+        # yandex_music иногда возвращает только первую короткую порцию.
+        # REST API позволяет запросить до 50 результатов; дополняем, а не заменяем.
+        if len(raw_tracks) < target:
+            try:
+                payload = self._request("/search", {
+                    "text": query,
+                    "type": "track",
+                    "page": 0,
+                    "page-size": target,
+                })
+                rest_tracks = (((payload.get("result") or {}).get("tracks") or {}).get("results") or [])
+                known = {
+                    str(getattr(item, "id", None) or (item.get("id") if isinstance(item, dict) else ""))
+                    for item in raw_tracks
+                }
+                raw_tracks.extend(
+                    item for item in rest_tracks
+                    if str(item.get("id") or "") not in known
+                )
+            except Exception as exc:
+                log.info("Yandex REST search supplement failed: %s", exc)
 
         out: list[dict] = []
         seen: set[str] = set()
@@ -2288,7 +2306,7 @@ class YandexMusicClient:
                 continue
             seen.add(key)
             out.append(track)
-            if len(out) >= max(limit, 20):
+            if len(out) >= target:
                 break
         return out
 
@@ -3782,7 +3800,8 @@ async def search_all(query: str, limit: int = RESULTS_LIMIT) -> list[dict]:
     _take(done)
 
     playable = sum(1 for t in collected if t.get("playable", True))
-    need = max(6, min(limit, 12))
+    # Mini App needs a wider candidate pool; bot/inline retain short waits via smaller limits.
+    need = max(6, min(limit, 40))
     if playable < need and pending:
         deadline = time.monotonic() + max(0.1, hard - soft)
         while pending and playable < need:
