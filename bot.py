@@ -4161,6 +4161,13 @@ async def fetch_track_obj(row: dict) -> dict | None:
     if cached and now - cached[1] < TRACK_META_TTL:
         return dict(cached[0])
 
+    if len(TRACK_META_LOCKS) > _CAPS:
+        for old_key, old_lock in list(TRACK_META_LOCKS.items()):
+            if old_key != cache_key and not old_lock.locked():
+                TRACK_META_LOCKS.pop(old_key, None)
+            if len(TRACK_META_LOCKS) <= _CAPS:
+                break
+
     lock = TRACK_META_LOCKS.setdefault(cache_key, asyncio.Lock())
     async with lock:
         now = time.monotonic()
