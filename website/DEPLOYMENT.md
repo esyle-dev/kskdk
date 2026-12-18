@@ -1,67 +1,73 @@
-# Развёртывание отдельного MP3ier Website
+# Развёртывание MP3ier на https://airis-cm.ru/music
 
-## Изоляция
+## Целевая схема
 
-- Telegram Mini App остаётся на текущем URL и продолжает использовать существующую конфигурацию.
-- Новый сайт раздаётся из каталога `website/` как отдельный сайт (отдельный hostname / server block).
-- Не добавляйте `website/` в существующий location `/music` и не меняйте URL Mini App.
-- Backend/API остаётся текущим приложением на `127.0.0.1:8091`.
+Новый standalone-сайт заменяет прежнюю страницу Mini App по адресу `/music`.
+Файлы сайта размещаются в `/var/www/music/`, а существующий backend MP3ier продолжает работать на `127.0.0.1:8091`.
 
-## Nginx server block template
+- `/music/` — статический сайт из каталога `/var/www/music/`.
+- `/music/api/*` — проксирование к существующему backend `127.0.0.1:8091/api/*`.
+- `/music` — перенаправление на `/music/`.
+- Остальные URL и сервисы домена не меняются.
 
-Перед применением замените `NEW_HOSTNAME` на выбранный отдельный hostname и настройте TLS-сертификат. Этот шаблон не меняет действующий server block:
+## Nginx location
+
+В существующем HTTPS server block для `airis-cm.ru` заменить прежний обработчик `/music` на эти location. Не добавлять второй конфликтующий location с тем же префиксом. Сначала сохранить копию текущего конфига.
 
 ```nginx
-server {
-    listen 80;
-    server_name NEW_HOSTNAME;
+location = /music {
+    return 301 /music/;
+}
 
-    root /var/www/mp3ier-website;
-    index index.html;
+location ^~ /music/api/ {
+    proxy_pass http://127.0.0.1:8091/api/;
+    proxy_http_version 1.1;
+    proxy_set_header Host $host;
+    proxy_set_header X-Real-IP $remote_addr;
+    proxy_set_header X-Forwarded-For $proxy_add_x_forwarded_for;
+    proxy_set_header X-Forwarded-Proto $scheme;
+    proxy_read_timeout 600s;
+    proxy_send_timeout 600s;
+}
 
-    location /api/ {
-        proxy_pass http://127.0.0.1:8091;
-        proxy_http_version 1.1;
-        proxy_set_header Host $host;
-        proxy_set_header X-Real-IP $remote_addr;
-        proxy_set_header X-Forwarded-For $proxy_add_x_forwarded_for;
-        proxy_set_header X-Forwarded-Proto $scheme;
-        proxy_read_timeout 600s;
-        proxy_send_timeout 600s;
-    }
-
-    location / {
-        try_files $uri $uri/ =404;
-    }
-
-    location ~* \.(css|js|svg|png|jpg|webp|woff2)$ {
-        expires 7d;
-        add_header Cache-Control "public, max-age=604800";
-        try_files $uri =404;
-    }
+location ^~ /music/ {
+    root /var/www;
+    try_files $uri $uri/ =404;
 }
 ```
 
-## Файлы
+Важно: `proxy_pass` с завершающим слешем преобразует `/music/api/search` в backend-путь `/api/search`.
 
-Скопируйте содержимое каталога `website/` в `/var/www/mp3ier-website/`. Проверьте права чтения для пользователя Nginx.
+## Развёртывание файлов
 
-## Проверки до включения DNS / TLS
+Скопировать всё содержимое каталога `website/` в `/var/www/music/` 
 
-1. Убедиться, что backend слушает `127.0.0.1:8091`.
-2. Проверить `nginx -t` до reload.
-3. Открыть новый hostname и проверить загрузку CSS, JS и логотипа.
-4. Проверить Telegram login: cookie устанавливается на новом hostname, API проксируется на тот же hostname.
-5. Проверить поиск, браузерный stream `/api/stream/{id}`, подготовку MP3 и `/api/file/{token}`.
-6. Проверить logout и истечение сессии.
+Команды после загрузки архива сайта:
 
-## Важные настройки backend
+```bash
+sudo mkdir -p /var/www/music
+sudo cp -a /path/to/website/. /var/www/music/
+sudo chown -R www-data:www-data /var/www/music
+sudo nginx -t
+sudo systemctl reload nginx
+```
 
-Сессионная cookie выставляется с `Path=/`, `HttpOnly`, `SameSite=Lax` и `Secure` при HTTPS. Так как браузер обращается к API через тот же новый hostname, отдельный CORS для фронтенда не нужен. Убедитесь, что reverse proxy передаёт `X-Forwarded-Proto`.
+## Проверки
 
-## До публичного запуска
+```bash
+curl -I https://airis-cm.ru/music/
+curl -I https://airis-cm.ru/music/site.css
+curl -I https://airis-cm.ru/music/site.js
+curl -i https://airis-cm.ru/music/api/me
+```
 
-- Указать отдельный hostname.
-- Заполнить юридические сведения и контакт оператора в `privacy.html` и `terms.html`.
-- Проверить, что Telegram deep-link login и доменные ограничения бота допускают новый hostname.
-- Проверить доступность источников и права на распространение материалов.
+Ожидаемо: HTML/CSS/JS возвращают 200; API без сессии может вернуть 401 или другой штатный JSON-ответ, но не HTML 404.
+
+После включения проверить Telegram login, поиск, stream, MP3 download, trending, lyrics, Wave, избранное, плейлисты, обложки и историю прослушивания.
+
+## Важные ограничения
+
+- Telegram login должен разрешать домен `airis-cm.ru` и работать через HTTPS.
+- Backend должен выставлять cookie, подходящую для HTTPS и пути `/` либо `/music`. Текущая cookie с `Path=/` подходит.
+- Проверить реальный callback/deep-link flow в браузере после выкладки.
+- Сохранить резервную копию прежнего location и статических файлов до переключения.
