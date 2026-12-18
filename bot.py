@@ -149,7 +149,7 @@ STREAM_CACHE_DIR = Path(os.getenv("YM_STREAM_CACHE_DIR", str(BASE_DIR / "stream_
 STREAM_CACHE_TTL = int(os.getenv("YM_STREAM_CACHE_TTL", "604800"))
 _YT_DIRECT_CACHE: dict[str, tuple[str, float]] = {}
 _YT_DIRECT_TTL = int(os.getenv("YM_YT_DIRECT_TTL", "3600"))
-WEB_RESULTS_LIMIT = int(os.getenv("AUDIUS_WEB_RESULTS", os.getenv("YM_WEB_RESULTS", "20")))
+WEB_RESULTS_LIMIT = int(os.getenv("AUDIUS_WEB_RESULTS", os.getenv("YM_WEB_RESULTS", "50")))
 WEBAPP_SESSION_SECRET = os.getenv("WEBAPP_SESSION_SECRET", "").strip()
 WEBAPP_SESSION_COOKIE = "ymusic_session"
 WEBAPP_SESSION_TTL = 30 * 24 * 60 * 60
@@ -3751,7 +3751,7 @@ async def search_all(query: str, limit: int = RESULTS_LIMIT) -> list[dict]:
     providers = list(PROVIDERS.values())
     if not providers:
         return []
-    per = max(8, min(limit, 20))
+    per = max(12, min(limit, 50))
     hard = max(2.0, ORGANISM_HARD_DEADLINE)
     soft = max(0.5, min(ORGANISM_SOFT_DEADLINE, hard))
 
