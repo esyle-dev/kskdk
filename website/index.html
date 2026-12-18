@@ -4,7 +4,7 @@
   <meta charset="utf-8">
   <meta name="viewport" content="width=device-width,initial-scale=1">
   <meta name="theme-color" content="#090a0d">
-  <meta name="description" content="MP3ier — находи, слушай и скачивай музыку.">
+  <meta name="description" content="MP3ier — находи, слушай и скачивай музыку. Поиск треков, онлайн-плеер и личная музыкальная коллекция."><meta name="robots" content="index,follow"><meta property="og:type" content="website"><meta property="og:title" content="MP3ier — музыка без границ"><meta property="og:description" content="Находи любимые треки, открывай новых исполнителей и слушай музыку онлайн."><meta property="og:image" content="https://airis-cm.ru/music/assets/mp3ier-mark.svg"><link rel="canonical" href="/">
   <link rel="icon" href="../webapp/assets/mp3ier-mark.svg" type="image/svg+xml">
   <link rel="stylesheet" href="site.css">
   <title>MP3ier — музыка без границ</title>
@@ -59,7 +59,7 @@
   <footer><a class="brand" href="#"><img src="../webapp/assets/mp3ier-mark.svg" alt=""><span>MP3ier</span></a><span>© <span id="year"></span> MP3ier</span><div><a href="privacy.html" data-i18n="privacy">Конфиденциальность</a><a href="terms.html" data-i18n="terms">Условия</a></div></footer>
 
   <div class="toast" id="toast" role="status"></div>
-  <div class="modal" id="loginModal" aria-hidden="true"><div class="modal-backdrop" data-close></div><section class="modal-card" role="dialog" aria-modal="true" aria-labelledby="modalTitle"><button class="modal-close" data-close aria-label="Закрыть">×</button><img src="../webapp/assets/mp3ier-mark.svg" alt="" class="modal-logo"><h2 id="modalTitle" data-i18n="modalTitle">Войти в MP3ier</h2><p data-i18n="modalText">Авторизуйся через Telegram — это займёт всего несколько секунд.</p><button class="btn btn-primary full" id="telegramLogin"><span>➤</span><span data-i18n="telegram">Продолжить с Telegram</span></button><small id="loginNote" data-i18n="loginNote">Откроется Telegram для подтверждения входа.</small></section></div>
+  <div class="modal" id="loginModal" aria-hidden="true"><div class="modal-backdrop" data-close></div><section class="modal-card" role="dialog" aria-modal="true" aria-labelledby="modalTitle"><button class="modal-close" data-close aria-label="Закрыть">×</button><img src="../webapp/assets/mp3ier-mark.svg" alt="" class="modal-logo"><h2 id="modalTitle" data-i18n="modalTitle">Войти в MP3ier</h2><p data-i18n="modalText">Авторизуйся через Telegram — это займёт всего несколько секунд.</p><button class="btn btn-primary full" id="telegramLogin"><span>➤</span><span data-i18n="telegram">Продолжить с Telegram</span></button><button class="btn btn-ghost full" id="logoutBtn" hidden>Выйти из аккаунта</button><small id="loginNote" data-i18n="loginNote">Откроется Telegram для подтверждения входа.</small></section></div>
 
   <div class="player" id="player" hidden><div class="player-track"><div class="player-cover" id="playerCover">♫</div><div><b id="playerTitle">—</b><small id="playerArtist">—</small></div></div><audio id="audio" controls preload="none"></audio><button id="playerClose" aria-label="Закрыть плеер">×</button></div>
   <script src="site.js" defer></script>
