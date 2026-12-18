@@ -19,7 +19,7 @@ This directory contains the independent browser website. It is intentionally sep
 
 ## Deployment model
 
-Deploy this directory as a separate virtual host/subdomain. Configure that host to serve these static files and reverse-proxy only `/api/*` to the existing MP3ier backend at `127.0.0.1:8091`. Do not replace or rewrite the existing `airis-cm.ru/music` location.
+Deploy this directory at `https://airis-cm.ru/music/`. Serve the static files under `/music/` and reverse-proxy `/music/api/*` to the existing MP3ier backend at `127.0.0.1:8091/api/*`. This intentionally replaces the previous Mini App page at `/music`; do not change unrelated routes or services.
 
 The Telegram login flow relies on the existing backend session cookie and bot login flow. Before enabling it on a new hostname, verify cookie domain/SameSite settings and add the hostname to the Telegram bot's allowed web app domains if required.
 
@@ -44,4 +44,4 @@ The `.github/workflows/website-checks.yml` workflow runs these checks for change
 
 ## Deployment status
 
-The standalone site is prepared in this branch only. It has not been deployed. The existing `https://airis-cm.ru/music` Mini App and its server configuration remain untouched.
+The standalone site is prepared in this branch for deployment at `https://airis-cm.ru/music/`. Deployment has not yet been performed.
