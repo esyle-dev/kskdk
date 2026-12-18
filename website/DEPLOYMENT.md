@@ -34,7 +34,7 @@ server {
         try_files $uri $uri/ =404;
     }
 
-    location ~* \\.(css|js|svg|png|jpg|webp|woff2)$ {
+    location ~* \.(css|js|svg|png|jpg|webp|woff2)$ {
         expires 7d;
         add_header Cache-Control "public, max-age=604800";
         try_files $uri =404;
