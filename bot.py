@@ -2295,6 +2295,44 @@ class YandexMusicClient:
             except Exception as exc:
                 log.info("Yandex REST search supplement failed: %s", exc)
 
+        # Если запрос совпадает с именем артиста, дополняем обычный поиск его каталогом.
+        # Не используем нечёткие совпадения: это защищает поиск трека от чужих дискографий.
+        try:
+            artist_payload = self._request("/search", {
+                "text": query,
+                "type": "artist",
+                "page": 0,
+                "page-size": 5,
+            })
+            artist_rows = (((artist_payload.get("result") or {}).get("artists") or {}).get("results") or [])
+            query_norm = _norm_text(query)
+            exact_artists = [
+                artist for artist in artist_rows
+                if isinstance(artist, dict)
+                and artist.get("id") is not None
+                and _norm_text(artist.get("name") or "") == query_norm
+            ][:1]
+            for artist in exact_artists:
+                artist_id = str(artist["id"])
+                for page in range(2):
+                    catalog = self._request(
+                        f"/artists/{artist_id}/tracks",
+                        {"page": page, "page-size": 50},
+                    )
+                    catalog_rows = ((catalog.get("result") or {}).get("tracks") or [])
+                    if not catalog_rows:
+                        break
+                    for item in catalog_rows:
+                        raw = item.get("track") if isinstance(item, dict) and isinstance(item.get("track"), dict) else item
+                        if isinstance(raw, dict) and raw.get("id"):
+                            raw_tracks.append(raw)
+                    pager = (catalog.get("result") or {}).get("pager") or {}
+                    total = int(pager.get("total") or 0)
+                    if total and (page + 1) * 50 >= total:
+                        break
+        except Exception as exc:
+            log.info("Yandex artist catalog search failed: %s", exc)
+
         out: list[dict] = []
         seen: set[str] = set()
         for raw in raw_tracks:
