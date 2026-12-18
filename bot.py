@@ -2297,6 +2297,7 @@ class YandexMusicClient:
 
         # Если запрос совпадает с именем артиста, дополняем обычный поиск его каталогом.
         # Не используем нечёткие совпадения: это защищает поиск трека от чужих дискографий.
+        artist_catalog: list[dict] = []
         try:
             artist_payload = self._request("/search", {
                 "text": query,
@@ -2325,13 +2326,15 @@ class YandexMusicClient:
                     for item in catalog_rows:
                         raw = item.get("track") if isinstance(item, dict) and isinstance(item.get("track"), dict) else item
                         if isinstance(raw, dict) and raw.get("id"):
-                            raw_tracks.append(raw)
+                            artist_catalog.append(raw)
                     pager = (catalog.get("result") or {}).get("pager") or {}
                     total = int(pager.get("total") or 0)
                     if total and (page + 1) * 50 >= total:
                         break
         except Exception as exc:
             log.info("Yandex artist catalog search failed: %s", exc)
+        if artist_catalog:
+            raw_tracks = artist_catalog + raw_tracks
 
         out: list[dict] = []
         seen: set[str] = set()
