@@ -1,16 +1,16 @@
 <!DOCTYPE html>
-<html lang="ru" data-theme="dark">
+<html lang="ru" data-theme="light">
 <head>
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1, maximum-scale=1, user-scalable=no, viewport-fit=cover">
 <title>MP3ier</title>
 <meta name="description" content="MP3ier — музыка из открытых источников в Telegram.">
-<meta name="theme-color" content="#000000">
-<meta name="color-scheme" content="dark light">
-<link rel="icon" href="assets/mp3ier-mark.svg" type="image/svg+xml">
-<link rel="manifest" href="manifest.webmanifest">
-<link rel="preload" href="assets/mp3ier-mark.svg" as="image" type="image/svg+xml">
-<link rel="stylesheet" href="style.css?v=21-20261218-search">
+<meta name="theme-color" content="#f4f5f7">
+<meta name="color-scheme" content="light dark">
+<link rel="icon" href="assets/mp3ier-mark.svg?v=22" type="image/svg+xml">
+<link rel="manifest" href="manifest.webmanifest?v=22">
+<link rel="preload" href="assets/mp3ier-mark.svg?v=22" as="image" type="image/svg+xml">
+<link rel="stylesheet" href="style.css?v=22-20261218-redesign">
 <script src="assets/telegram-web-app.js"></script>
 </head>
 <body>
@@ -61,7 +61,7 @@
 
 <div id="login" class="login">
   <div class="login-art">
-    <img src="assets/mp3ier-mark.svg" alt="" width="96" height="96">
+    <img src="assets/mp3ier-mark.svg?v=22" alt="" width="96" height="96">
     <span class="login-glow"></span>
   </div>
   <div class="login-kicker">Твоя музыка</div>
@@ -85,7 +85,7 @@
         </div>
         <div class="top-actions">
           <button class="icon-btn glass" id="homeSettings" data-icon-button type="button" aria-label="Настройки">
-            <span class="icon-lottie settings-icon" data-icon-lottie="icons/settings.json" aria-hidden="true"></span>
+            <span class="icon-lottie settings-icon" data-icon-lottie="icons/settings.json?v=22" aria-hidden="true"></span>
           </button>
           <button class="avatar-btn" id="homeAvatar" type="button" aria-label="Профиль"><span>?</span></button>
         </div>
@@ -165,7 +165,7 @@
         <div class="top-title">Поиск</div>
         <div class="top-actions">
           <button class="icon-btn glass" id="searchSettings" data-icon-button type="button" aria-label="Настройки">
-            <span class="icon-lottie settings-icon" data-icon-lottie="icons/settings.json" aria-hidden="true"></span>
+            <span class="icon-lottie settings-icon" data-icon-lottie="icons/settings.json?v=22" aria-hidden="true"></span>
           </button>
         </div>
       </div>
@@ -199,7 +199,7 @@
         <div class="top-title">Медиатека</div>
         <div class="top-actions">
           <button class="icon-btn glass" id="libSettings" data-icon-button type="button" aria-label="Настройки">
-            <span class="icon-lottie settings-icon" data-icon-lottie="icons/settings.json" aria-hidden="true"></span>
+            <span class="icon-lottie settings-icon" data-icon-lottie="icons/settings.json?v=22" aria-hidden="true"></span>
           </button>
         </div>
       </div>
@@ -220,7 +220,7 @@
       <div class="profile-cover">
         <div class="profile-glow"></div>
         <button class="icon-btn glass profile-settings" id="profileSettings" data-icon-button type="button" aria-label="Настройки">
-          <span class="icon-lottie settings-icon" data-icon-lottie="icons/settings.json" aria-hidden="true"></span>
+          <span class="icon-lottie settings-icon" data-icon-lottie="icons/settings.json?v=22" aria-hidden="true"></span>
         </button>
       </div>
       <div class="profile-card">
@@ -271,9 +271,9 @@
 
   <nav class="tabbar glass" id="tabbar" aria-label="Навигация">
     <span class="lens" aria-hidden="true"></span>
-    <button class="on" data-go="home" type="button"><span class="icon-lottie tab-icon" data-icon-lottie="icons/home.json" aria-hidden="true"></span><span>Главная</span></button>
-    <button data-go="search" type="button"><span class="icon-lottie tab-icon" data-icon-lottie="icons/search.json" aria-hidden="true"></span><span>Поиск</span></button>
-    <button data-go="library" type="button"><span class="icon-lottie tab-icon" data-icon-lottie="icons/mediateka.json" aria-hidden="true"></span><span>Медиатека</span></button>
+    <button class="on" data-go="home" type="button"><span class="icon-lottie tab-icon" data-icon-lottie="icons/home.json?v=22" aria-hidden="true"></span><span>Главная</span></button>
+    <button data-go="search" type="button"><span class="icon-lottie tab-icon" data-icon-lottie="icons/search.json?v=22" aria-hidden="true"></span><span>Поиск</span></button>
+    <button data-go="library" type="button"><span class="icon-lottie tab-icon" data-icon-lottie="icons/mediateka.json?v=22" aria-hidden="true"></span><span>Медиатека</span></button>
     <button data-go="profile" type="button"><span class="tab-avatar" id="tabAvatar">?</span><span>Профиль</span></button>
   </nav>
 
@@ -300,7 +300,7 @@
         <button class="player-mid" id="playerPrev" type="button" aria-label="Предыдущий"><svg class="ic"><use href="#i-prev"/></svg></button>
         <button class="player-play" id="playerPlay" type="button" aria-label="Играть"><svg class="ic"><use href="#i-play"/></svg></button>
         <button class="player-mid" id="playerNext" type="button" aria-label="Следующий"><svg class="ic"><use href="#i-next"/></svg></button>
-        <button class="player-small" id="playerRepeat" type="button" aria-label="Повтор"><svg class="ic"><use href="#i-repeat"/></svg></button>
+        <button class="player-small" id="playerRepeat" type="button" aria-label="Повтор выключен" aria-pressed="false"><svg class="ic"><use href="#i-repeat"/></svg><span class="repeat-badge" id="repeatBadge" hidden>1</span></button>
       </div>
       <div class="player-actions">
         <button class="player-action" id="playerLike" type="button"><svg class="ic"><use href="#i-heart"/></svg><span>Нравится</span></button>
@@ -362,7 +362,7 @@
           <div class="group-title">Качество</div>
           <div class="group">
             <div class="row"><span class="row-ic blue"><svg class="ic"><use href="#i-music"/></svg></span><span class="row-main"><span class="row-name">Битрейт</span><span class="row-meta">Максимальный доступный</span></span><span class="row-val">Auto</span></div>
-            <div class="row"><span class="row-ic purple"><svg class="ic"><use href="#i-repeat"/></svg></span><span class="row-main"><span class="row-name">Повтор</span><span class="row-meta">Повторять очередь</span></span><button class="switch" data-setting="repeat" type="button" aria-label="Повтор"></button></div>
+            <div class="row"><span class="row-ic purple"><svg class="ic"><use href="#i-repeat"/></svg></span><span class="row-main"><span class="row-name">Повтор</span><span class="row-meta" id="repeatMeta">Выключен</span></span><button class="switch" data-setting="repeat" type="button" aria-label="Повтор"></button></div>
           </div>
         </section>
 
@@ -384,7 +384,7 @@
 
         <section class="settings-pane">
           <div class="about-card">
-            <img src="assets/mp3ier-mark.svg" alt="" width="72" height="72">
+            <img src="assets/mp3ier-mark.svg?v=22" alt="" width="72" height="72">
             <b>MP3ier</b>
             <span>Версия 8 · музыка из открытых источников</span>
           </div>
@@ -396,7 +396,7 @@
             <div class="row"><span class="row-ic purple">M</span><span class="row-main"><span class="row-name">MusicBrainz</span><span class="row-meta">ISRC и метаданные</span></span><span class="dot on"></span></div>
           </div>
           <div class="group">
-            <button class="row" data-action="bot" type="button"><span class="row-ic cyan"><svg class="ic"><use href="#i-telegram"/></svg></span><span class="row-main"><span class="row-name">Открыть бота</span><span class="row-meta" id="botLabel2">@mp3_gay</span></span><svg class="ic chev"><use href="#i-chev-r"/></svg></button>
+            <button class="row" data-action="bot" type="button"><span class="row-ic cyan"><svg class="ic"><use href="#i-telegram"/></svg></span><span class="row-main"><span class="row-name">Открыть бота</span><span class="row-meta" id="botLabel2">@mp3ier_bot</span></span><svg class="ic chev"><use href="#i-chev-r"/></svg></button>
           </div>
         </section>
       </div>
@@ -406,6 +406,6 @@
   <div class="toast" id="toast" role="status" aria-live="polite"></div>
 </div>
 
-<script type="module" src="app.js?v=21-20261218-search"></script>
+<script type="module" src="app.js?v=23-20261218-redesign"></script>
 </body>
 </html>

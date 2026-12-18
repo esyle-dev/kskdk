@@ -1,0 +1,5 @@
+aiogram==3.31.0
+requests>=2.31
+mutagen>=1.47,<2
+Pillow>=10.0
+pycryptodome>=3.20

@@ -25,23 +25,25 @@ const escAttr = esc;
 const VIEWS = ['home', 'search', 'library', 'profile'];
 
 const MOODS = [
-  { t: 'Энергия', s: 'Бодрый бит', c: '#ff9f0a', icon: 'i-bolt', q: 'dance' },
-  { t: 'Спокойствие', s: 'Тихий вечер', c: '#5e5ce6', icon: 'i-moon', q: 'chill' },
-  { t: 'Вечеринка', s: 'Громче!', c: '#ff375f', icon: 'i-party', q: 'party' },
-  { t: 'В дорогу', s: 'Долгая поездка', c: '#30d158', icon: 'i-car', q: 'road trip' },
-  { t: 'Романтика', s: 'Для двоих', c: '#ff2d55', icon: 'i-heart-fill', q: 'love songs' },
-  { t: 'Хиты', s: 'Популярное', c: '#32ade6', icon: 'i-fire', q: 'hits' },
+  { t: 'Энергия', s: 'Бодрый бит', c: '#8a6a45', icon: 'i-bolt', q: 'dance' },
+  { t: 'Спокойствие', s: 'Тихий вечер', c: '#5f6b7a', icon: 'i-moon', q: 'chill' },
+  { t: 'Вечеринка', s: 'Громче!', c: '#6e5a78', icon: 'i-party', q: 'party' },
+  { t: 'В дорогу', s: 'Долгая поездка', c: '#56705f', icon: 'i-car', q: 'road trip' },
+  { t: 'Романтика', s: 'Для двоих', c: '#7c6a5e', icon: 'i-heart-fill', q: 'love songs' },
+  { t: 'Хиты', s: 'Популярное', c: '#5c6470', icon: 'i-fire', q: 'hits' },
 ];
 
 const SUGGESTIONS = ['Хиты', 'Chill', 'Phonk', 'Рэп', 'Инди', 'Рок'];
 
+const THEME_COLORS = { light: '#f4f5f7', dark: '#0f1115' };
+
 const settings = {
-  theme: LS.get('theme', 'dark') === 'light' ? 'light' : 'dark',
+  theme: LS.get('theme', 'light') === 'dark' ? 'dark' : 'light',
   anim: LS.get('anim', '1') !== '0',
   progress: LS.get('progress', '1') !== '0',
   autonext: LS.get('autonext', '1') !== '0',
   shuffle: LS.get('shuffle', '0') === '1',
-  repeat: LS.get('repeat', '0') === '1',
+  repeat: false,
 };
 
 const state = {
@@ -62,6 +64,9 @@ const state = {
   lbLoading: false,
   searchController: null,
   searchTimer: 0,
+  searchMeta: null,
+  searchMisspell: '',
+  searchLimit: 60,
   sheetTrack: null,
   libTab: 'likes',
   libPlaylist: null,
@@ -80,8 +85,36 @@ const state = {
 
 const audio = new Audio();
 audio.preload = 'auto';
-let repeatOneEnabled = LS.get('repeat-one', '0') === '1';
-audio.loop = repeatOneEnabled;
+
+function loadRepeatMode() {
+  const stored = LS.get('repeat-mode', '');
+  if (stored === 'off' || stored === 'all' || stored === 'one') return stored;
+  if (LS.get('repeat-one', '0') === '1') return 'one';
+  if (LS.get('repeat', '0') === '1') return 'all';
+  return 'off';
+}
+
+let repeatMode = loadRepeatMode();
+audio.loop = repeatMode === 'one';
+settings.repeat = repeatMode !== 'off';
+
+function saveRepeatMode() {
+  LS.set('repeat-mode', repeatMode);
+  LS.set('repeat', repeatMode !== 'off' ? '1' : '0');
+  LS.set('repeat-one', repeatMode === 'one' ? '1' : '0');
+  state.settings.repeat = repeatMode !== 'off';
+  audio.loop = repeatMode === 'one';
+}
+
+function cycleRepeatMode() {
+  repeatMode = repeatMode === 'off' ? 'all' : repeatMode === 'all' ? 'one' : 'off';
+  saveRepeatMode();
+  haptic();
+  syncSettingsUI();
+  toast(repeatMode === 'off'
+    ? 'Повтор выключен'
+    : repeatMode === 'all' ? 'Повтор очереди включён' : 'Повтор текущего трека включён');
+}
 
 const lottieInstances = new Map();
 const lottieData = new Map();
@@ -261,6 +294,42 @@ function fetchAnimation(url) {
   return lottieData.get(url);
 }
 
+const LOTTIE_SHAPE_SELECTOR = 'svg path, svg rect, svg circle, svg ellipse, svg polygon, svg polyline, svg line';
+
+// Lottie JSON stores hard-coded RGB colors. Recolor the rendered SVG to
+// currentColor so icons always follow the active tab/theme/settings color.
+function recolorLottieSvg(container) {
+  if (!container) return;
+  container.querySelectorAll(LOTTIE_SHAPE_SELECTOR).forEach((node) => {
+    const fill = node.getAttribute('fill');
+    if (fill && fill !== 'none' && fill !== 'transparent' && fill !== 'currentColor') {
+      node.setAttribute('fill', 'currentColor');
+    }
+    const stroke = node.getAttribute('stroke');
+    if (stroke && stroke !== 'none' && stroke !== 'transparent' && stroke !== 'currentColor') {
+      node.setAttribute('stroke', 'currentColor');
+    }
+    if (node.style) {
+      if (node.style.fill && node.style.fill !== 'none' && node.style.fill !== 'transparent' && node.style.fill !== 'currentColor') {
+        node.style.fill = 'currentColor';
+      }
+      if (node.style.stroke && node.style.stroke !== 'none' && node.style.stroke !== 'transparent' && node.style.stroke !== 'currentColor') {
+        node.style.stroke = 'currentColor';
+      }
+    }
+  });
+}
+
+function restAnimation(animation) {
+  if (!animation) return;
+  try {
+    const total = Number(animation.totalFrames) || 0;
+    animation.goToAndStop(total > 1 ? total - 1 : 0, true);
+  } catch {
+    try { animation.goToAndStop(0, true); } catch {}
+  }
+}
+
 async function mountLottie(el, url) {
   if (!el || lottieInstances.has(el) || el.dataset.lottieBusy) return;
   el.dataset.lottieBusy = '1';
@@ -302,12 +371,19 @@ async function mountDuckCycle(el) {
     });
     lottieInstances.set(el, animation);
     el.dataset.mounted = '1';
+    const totalFrames = Math.max(1, Math.floor(Number(animation.totalFrames) || 1));
+    // Each duck starts at its own point in the cycle so multiple empty states
+    // never move in lockstep.
+    const startFrame = Math.floor(Math.random() * totalFrames);
     const screen = el.closest('.screen'), sheet = el.closest('.sheet'), player = el.closest('.player');
     const visible = (!screen || screen.classList.contains('on'))
       && (!sheet || sheet.classList.contains('on'))
       && (!player || player.classList.contains('on')) && !el.closest('[hidden]');
-    if (state.settings.anim && !REDUCED && visible) animation.play();
-    else animation.goToAndStop(0, true);
+    if (state.settings.anim && !REDUCED && visible) {
+      try { animation.goToAndPlay(startFrame, true); } catch { animation.play(); }
+    } else {
+      try { animation.goToAndStop(startFrame, true); } catch {}
+    }
   } catch {
     /* Keep the empty-state layout usable if an animation fails. */
   } finally { delete el.dataset.duckBusy; }
@@ -324,8 +400,9 @@ async function playIconAnimation(el, replay = false) {
   if (!el) return;
   const isSettingsIcon = el.classList.contains('settings-icon');
   const canAnimate = state.settings.anim && !REDUCED;
-  if (isSettingsIcon && replay) return;
-  if (el.dataset.iconBusy === '1' || (!replay && el.dataset.iconPlayed === '1')) return;
+  const shouldReplay = replay && !isSettingsIcon && canAnimate;
+  if (el.dataset.iconBusy === '1') return;
+  if (!shouldReplay && el.dataset.iconPlayed === '1') return;
   el.dataset.iconBusy = '1';
   try {
     let animation = lottieInstances.get(el);
@@ -339,14 +416,24 @@ async function playIconAnimation(el, replay = false) {
       });
       lottieInstances.set(el, animation);
       el.dataset.mounted = '1';
-      try { animation.goToAndStop(0, true); } catch {}
+      animation.addEventListener('DOMLoaded', () => {
+        recolorLottieSvg(el);
+        if (el.dataset.iconPlaying !== '1') restAnimation(animation);
+      });
+      animation.addEventListener('complete', () => {
+        delete el.dataset.iconPlaying;
+        recolorLottieSvg(el);
+        restAnimation(animation);
+      });
     }
+    recolorLottieSvg(el);
     el.dataset.iconPlayed = '1';
     delete el.dataset.iconRetries;
-    if (replay && !isSettingsIcon && canAnimate) {
-      try { animation.goToAndPlay(0, true); } catch { animation.play(); }
+    if (shouldReplay) {
+      el.dataset.iconPlaying = '1';
+      try { animation.goToAndPlay(0, true); } catch { try { animation.play(); } catch {} }
     } else {
-      try { animation.goToAndStop(0, true); } catch {}
+      restAnimation(animation);
     }
   } catch {
     const retries = Number(el.dataset.iconRetries || 0);
@@ -384,7 +471,11 @@ function resetTabIcon(view) {
   const button = qs('.tabbar button[data-go="' + view + '"]');
   const icon = button?.querySelector('[data-icon-lottie]');
   const animation = icon && lottieInstances.get(icon);
-  if (animation) { try { animation.goToAndStop(0, true); } catch {} }
+  if (animation) {
+    delete icon.dataset.iconPlaying;
+    restAnimation(animation);
+    recolorLottieSvg(icon);
+  }
 }
 function playTabIcon(view) {
   const button = qs('.tabbar button[data-go="' + view + '"]');
@@ -412,9 +503,14 @@ function pauseScreenLottie() {
     try {
       if (el.dataset.iconLottie) {
         if (hidden) animation.pause();
-      } else {
-        hidden ? animation.pause() : animation.play();
+        return;
       }
+      if (el.dataset.duck) {
+        if (hidden) animation.pause();
+        else if (!REDUCED) animation.play();
+        return;
+      }
+      hidden ? animation.pause() : animation.play();
     } catch {}
   });
 }
@@ -536,7 +632,7 @@ async function loadConfig() {
 }
 
 function applyConfig() {
-  const bot = String(state.config.bot_username || 'mp3_gay').replace(/^@/, '');
+  const bot = String(state.config.bot_username || 'mp3ier_bot').replace(/^@/, '');
   const label = '@' + bot;
   if ($('botLabel')) $('botLabel').textContent = label;
   if ($('botLabel2')) $('botLabel2').textContent = label;
@@ -707,7 +803,7 @@ function trackRow(track, listKey, index) {
         '<svg class="ic" aria-hidden="true"><use href="#' + (liked ? 'i-heart-fill' : 'i-heart') + '"/></svg>' +
       '</button>' +
       '<button class="icon-btn" type="button" data-more="' + escAttr(track.id) + '" data-icon-button aria-label="Действия">' +
-        '<span class="icon-lottie more-icon" data-icon-lottie="icons/tri.json" aria-hidden="true"></span>' +
+        '<span class="icon-lottie more-icon" data-icon-lottie="icons/tri.json?v=22" aria-hidden="true"></span>' +
       '</button>' +
     '</span>' +
   '</div>';
@@ -769,9 +865,69 @@ function resetSearch() {
   if ($('searchResults')) { $('searchResults').hidden = true; $('searchResults').innerHTML = ''; }
   if ($('searchEmpty')) $('searchEmpty').hidden = true;
   state.lists.search = [];
+  state.searchMeta = null;
+  state.searchMisspell = '';
+  state.searchLimit = 60;
   renderSearchChips();
   mountDucks($('search'));
   pauseScreenLottie();
+}
+
+function searchMetaText(meta, total, shown) {
+  if (!meta || typeof meta !== 'object') {
+    return 'Показано ' + shown + ' из ' + total + ' · результаты могут быть неполными';
+  }
+  const artist = meta.artist && typeof meta.artist === 'object' ? meta.artist : null;
+  const parts = [];
+  if (meta.kind === 'artist' && artist) {
+    if (artist.name) parts.push('Артист: ' + artist.name);
+    const catalogTotal = Number(artist.catalog_total) || 0;
+    if (artist.catalog_complete) {
+      parts.push('Дискография: ' + (catalogTotal || total) + ' треков');
+    } else if (catalogTotal) {
+      parts.push('Показано ' + shown + ' из ' + catalogTotal + ' · каталог загружен частично');
+    } else {
+      parts.push('Показано ' + shown + ' · полный каталог получить не удалось');
+    }
+  } else {
+    if (meta.complete) parts.push('Найдено: ' + total);
+    else parts.push('Показано ' + shown + ' из ' + total + ' · выдача может быть неполной');
+    if (artist && artist.name) parts.push('Артист: ' + artist.name);
+  }
+  if (meta.limited_reason === 'provider_timeout' || (Array.isArray(meta.timed_out) && meta.timed_out.length)) {
+    parts.push('часть источников не ответила');
+  }
+  return parts.filter(Boolean).join(' · ');
+}
+
+function renderSearchResults() {
+  const results = $('searchResults');
+  const empty = $('searchEmpty');
+  if (!results) return;
+  const list = state.lists.search || [];
+  if (!list.length) {
+    results.hidden = true;
+    results.innerHTML = '';
+    if (empty) empty.hidden = false;
+    return;
+  }
+  if (empty) empty.hidden = true;
+  results.hidden = false;
+  const shownCount = Math.min(state.searchLimit, list.length);
+  const visible = list.slice(0, shownCount);
+  const metaText = searchMetaText(state.searchMeta, list.length, shownCount);
+  let html = '<div class="search-meta" role="status">' + esc(metaText) + '</div>';
+  if (state.searchMisspell) {
+    html += '<div class="search-hint">Возможно, вы имели в виду ' +
+      '<button class="search-hint-link" type="button" data-q="' + escAttr(state.searchMisspell) + '">' +
+      esc(state.searchMisspell) + '</button></div>';
+  }
+  html += visible.map((t, i) => trackRow(t, 'search', i)).join('');
+  if (shownCount < list.length) {
+    html += '<button class="btn secondary sm search-more" data-action="search-more" type="button">Показать ещё · осталось ' + (list.length - shownCount) + '</button>';
+  }
+  results.innerHTML = html;
+  syncPlayingRows();
 }
 
 async function performSearch(query, { remember = true } = {}) {
@@ -793,9 +949,11 @@ async function performSearch(query, { remember = true } = {}) {
     if (controller !== state.searchController) return;
     const list = registerList(Array.isArray(r) ? r : (r && Array.isArray(r.results) ? r.results : []));
     state.lists.search = list;
+    state.searchMeta = r && typeof r === 'object' && r.meta && typeof r.meta === 'object' ? r.meta : null;
+    state.searchMisspell = r && typeof r === 'object' && typeof r.misspell === 'string' ? r.misspell : '';
+    state.searchLimit = 60;
     if (list.length) {
-      if (results) { results.hidden = false; results.innerHTML = '<div class="search-meta" role="status">Показано треков: ' + list.length + '</div>' + list.map((t, i) => trackRow(t, 'search', i)).join(''); }
-      if (empty) empty.hidden = true;
+      renderSearchResults();
       if (remember) addRecentSearch(q);
     } else {
       if (results) { results.hidden = true; results.innerHTML = ''; }
@@ -901,6 +1059,12 @@ function renderLibrary() {
   syncPlayingRows();
 }
 
+function playlistSummary(playlist) {
+  const tracks = Array.isArray(playlist && playlist.tracks) ? playlist.tracks : [];
+  const seconds = tracks.reduce((sum, t) => sum + trackSeconds(t), 0);
+  return tracks.length + ' треков' + (seconds ? ' · ' + fmtLong(seconds) : '');
+}
+
 function renderPlaylistList() {
   const body = $('libBody');
   if (!body) return;
@@ -918,7 +1082,7 @@ function renderPlaylistList() {
   body.innerHTML = '<div class="list-card">' + playlists.map((p) =>
     '<button class="row playlist-row" data-playlist="' + escAttr(p.id) + '" type="button">' +
       (p.cover ? '<span class="playlist-thumb" style="background-image:url(&quot;' + escAttr(p.cover) + '&quot;)"></span>' : '<span class="row-ic blue"><svg class="ic" aria-hidden="true"><use href="#i-list"/></svg></span>') +
-      '<span class="row-main"><span class="row-name">' + esc(p.name) + '</span><span class="row-meta">' + ((p.tracks && p.tracks.length) || 0) + ' треков</span></span>' +
+      '<span class="row-main"><span class="row-name">' + esc(p.name) + '</span><span class="row-meta">' + esc(playlistSummary(p)) + '</span></span>' +
       '<svg class="ic chev" aria-hidden="true"><use href="#i-chev-r"/></svg>' +
     '</button>'
   ).join('') + '</div>';
@@ -989,7 +1153,7 @@ function renderProfilePlaylists() {
   el.innerHTML = playlists.slice(0, 5).map((p) =>
     '<button class="row playlist-row" data-playlist="' + escAttr(p.id) + '" type="button">' +
       (p.cover ? '<span class="playlist-thumb" style="background-image:url(&quot;' + escAttr(p.cover) + '&quot;)"></span>' : '<span class="row-ic blue"><svg class="ic" aria-hidden="true"><use href="#i-list"/></svg></span>') +
-      '<span class="row-main"><span class="row-name">' + esc(p.name) + '</span><span class="row-meta">' + ((p.tracks && p.tracks.length) || 0) + ' треков</span></span>' +
+      '<span class="row-main"><span class="row-name">' + esc(p.name) + '</span><span class="row-meta">' + esc(playlistSummary(p)) + '</span></span>' +
       '<svg class="ic chev" aria-hidden="true"><use href="#i-chev-r"/></svg>' +
     '</button>'
   ).join('');
@@ -1022,18 +1186,20 @@ function renderSettingsProfile() {
 }
 
 function applySettings() {
-  document.documentElement.dataset.theme = state.settings.theme;
-  renderCrystalMesh();
-  document.documentElement.style.colorScheme = state.settings.theme;
+  const theme = state.settings.theme === 'dark' ? 'dark' : 'light';
+  const themeColor = THEME_COLORS[theme];
+  document.documentElement.dataset.theme = theme;
+  document.documentElement.style.colorScheme = theme;
   document.body.classList.toggle('no-anim', !state.settings.anim);
   document.body.classList.toggle('no-progress', !state.settings.progress);
   const meta = qs('meta[name="theme-color"]');
-  if (meta) meta.setAttribute('content', state.settings.theme === 'light' ? '#efeff4' : '#000000');
+  if (meta) meta.setAttribute('content', themeColor);
   const tg = window.Telegram?.WebApp;
   try {
-    tg?.setHeaderColor?.(state.settings.theme === 'light' ? '#efeff4' : '#000000');
-    tg?.setBackgroundColor?.(state.settings.theme === 'light' ? '#efeff4' : '#000000');
+    tg?.setHeaderColor?.(themeColor);
+    tg?.setBackgroundColor?.(themeColor);
   } catch {}
+  crystalWake();
   syncSettingsUI();
   pauseScreenLottie();
 }
@@ -1045,7 +1211,7 @@ function syncSettingsUI() {
     progress: state.settings.progress,
     autonext: state.settings.autonext,
     shuffle: state.settings.shuffle,
-    repeat: state.settings.repeat,
+    repeat: repeatMode !== 'off',
   };
   qsa('[data-setting]').forEach((b) => {
     const on = !!map[b.dataset.setting];
@@ -1053,22 +1219,34 @@ function syncSettingsUI() {
     b.setAttribute('aria-checked', on ? 'true' : 'false');
   });
   $('playerShuffle')?.classList.toggle('on', state.settings.shuffle);
-  $('playerRepeat')?.classList.toggle('on', repeatOneEnabled);
-  $('playerRepeat')?.setAttribute('aria-label', repeatOneEnabled ? 'Повтор трека включён' : 'Повтор трека выключен');
-  $('playerRepeat')?.setAttribute('aria-pressed', repeatOneEnabled ? 'true' : 'false');
-}
-
-function toggleRepeatOne() {
-  repeatOneEnabled = !repeatOneEnabled;
-  audio.loop = repeatOneEnabled;
-  LS.set('repeat-one', repeatOneEnabled ? '1' : '0');
-  haptic();
-  syncSettingsUI();
-  toast(repeatOneEnabled ? 'Повтор текущего трека включён' : 'Повтор текущего трека выключен');
+  const repeatBtn = $('playerRepeat');
+  if (repeatBtn) {
+    repeatBtn.classList.toggle('on', repeatMode !== 'off');
+    repeatBtn.classList.toggle('one', repeatMode === 'one');
+    repeatBtn.setAttribute('aria-label', repeatMode === 'off'
+      ? 'Повтор выключен'
+      : repeatMode === 'all' ? 'Повтор очереди включён' : 'Повтор текущего трека включён');
+    repeatBtn.setAttribute('aria-pressed', repeatMode !== 'off' ? 'true' : 'false');
+  }
+  const badge = $('repeatBadge');
+  if (badge) badge.hidden = repeatMode !== 'one';
+  const repeatMeta = $('repeatMeta');
+  if (repeatMeta) {
+    repeatMeta.textContent = repeatMode === 'off'
+      ? 'Выключен'
+      : repeatMode === 'all' ? 'Вся очередь' : 'Текущий трек';
+  }
 }
 
 function toggleSetting(key) {
   const s = state.settings;
+  if (key === 'repeat') {
+    repeatMode = repeatMode === 'off' ? 'all' : 'off';
+    saveRepeatMode();
+    haptic();
+    applySettings();
+    return;
+  }
   if (key === 'theme') {
     s.theme = s.theme === 'light' ? 'dark' : 'light';
     LS.set('theme', s.theme);
@@ -1080,7 +1258,7 @@ function toggleSetting(key) {
   }
   haptic();
   applySettings();
-  if (key === 'shuffle' || key === 'repeat') updatePlayer();
+  if (key === 'shuffle') updatePlayer();
 }
 
 function openSettings() {
@@ -1230,7 +1408,7 @@ function playTrack(track, listKey = '', list = null, index = 0) {
   state.index = index >= 0 ? index : 0;
   if (state.index < 0) state.index = 0;
   state.duration = trackSeconds(track);
-  audio.loop = repeatOneEnabled;
+  audio.loop = repeatMode === 'one';
   audio.src = 'api/stream/' + encodeURIComponent(track.id);
   const promise = audio.play();
   if (promise && promise.catch) promise.catch(() => toast('Не удалось включить трек'));
@@ -1271,7 +1449,7 @@ function nextTrack(auto = false) {
     return;
   }
   if (state.index + 1 < state.queue.length) { playIndex(state.index + 1); return; }
-  if (state.settings.repeat) { playIndex(0); return; }
+  if (repeatMode === 'all') { playIndex(0); return; }
   if (auto && state.queueName === 'wave') { playWave(true); return; }
   if (!auto) toast('Это был последний трек');
 }
@@ -1286,7 +1464,7 @@ function prevTrack() {
     return;
   }
   if (state.index > 0) { playIndex(state.index - 1); return; }
-  if (state.settings.repeat) { playIndex(state.queue.length - 1); return; }
+  if (repeatMode === 'all') { playIndex(state.queue.length - 1); return; }
   audio.currentTime = 0;
 }
 
@@ -1349,6 +1527,10 @@ audio.addEventListener('loadedmetadata', () => {
 
 audio.addEventListener('ended', () => {
   flushListen();
+  if (repeatMode === 'one') {
+    try { audio.currentTime = 0; audio.play(); } catch {}
+    return;
+  }
   if (state.settings.autonext) nextTrack(true);
 });
 
@@ -1612,7 +1794,7 @@ async function prepareDownload(track) {
   haptic();
   toast('Готовлю файл…');
   try {
-    const r = await api('api/prepare', { method: 'POST', body: { id: track.id }, timeoutMs: 10 * 60 * 1000 });
+    const r = await api('api/prepare', { method: 'POST', body: { id: track.id }, timeoutMs: 4 * 60 * 1000 });
     if (r && r.url) {
       triggerDownload(r.url, r.filename);
       toast('Файл готов');
@@ -1664,7 +1846,7 @@ async function shareTrack(track) {
 }
 
 function openBot() {
-  const bot = String(state.config.bot_username || 'mp3_gay').replace(/^@/, '');
+  const bot = String(state.config.bot_username || 'mp3ier_bot').replace(/^@/, '');
   const url = 'https://t.me/' + bot;
   const tg = window.Telegram?.WebApp;
   try {
@@ -1674,7 +1856,7 @@ function openBot() {
 }
 
 async function shareApp() {
-  const bot = String(state.config.bot_username || 'mp3_gay').replace(/^@/, '');
+  const bot = String(state.config.bot_username || 'mp3ier_bot').replace(/^@/, '');
   const url = 'https://t.me/' + bot;
   const text = 'Слушаю музыку в MP3ier';
   const tg = window.Telegram?.WebApp;
@@ -1727,7 +1909,9 @@ function clearCache() {
     Object.keys(localStorage).filter((k) => k.startsWith('mp3ier_')).forEach((k) => localStorage.removeItem(k));
   } catch {}
   state.recentSearches = [];
-  Object.assign(state.settings, { theme: 'dark', anim: true, progress: true, autonext: true, shuffle: false, repeat: false });
+  repeatMode = 'off';
+  saveRepeatMode();
+  Object.assign(state.settings, { theme: 'light', anim: true, progress: true, autonext: true, shuffle: false, repeat: false });
   applySettings();
   renderSearchChips();
   updateMini();
@@ -1745,7 +1929,7 @@ async function doLogout() {
 function openAbout() {
   haptic();
   openSheet('О MP3ier',
-    '<div class="about-card"><img src="assets/mp3ier-mark.svg" alt="" width="72" height="72"><b>MP3ier</b><span>Версия 8 · музыка из открытых источников</span></div>' +
+    '<div class="about-card"><img src="assets/mp3ier-mark.svg?v=22" alt="" width="72" height="72"><b>MP3ier</b><span>Версия 8 · музыка из открытых источников</span></div>' +
     '<div class="empty-state"><div class="duck" data-duck="vote"></div><h3>Спасибо, что слушаешь</h3><p>Музыка из VK и других источников. Собирай плейлисты и делись треками.</p></div>'
   );
   mountDucks($('sheetBody'));
@@ -1778,8 +1962,15 @@ function setView(id) {
     renderHome();
   }
   window.scrollTo({ top: 0, behavior: state.settings.anim ? 'smooth' : 'auto' });
+  updateTopScrolled();
+  if (id === 'home') crystalWake();
   pauseScreenLottie();
   updateBackButton();
+}
+
+function updateTopScrolled() {
+  const scrolled = window.scrollY > 8;
+  qsa('.screen.on .top').forEach((top) => top.classList.toggle('scrolled', scrolled));
 }
 
 function updateBodyLock() {
@@ -1858,6 +2049,10 @@ function handleAction(action) {
   switch (action) {
     case 'refresh-trending':
       loadTrending(true);
+      break;
+    case 'search-more':
+      state.searchLimit += 60;
+      renderSearchResults();
       break;
     case 'bot':
       openBot();
@@ -2121,7 +2316,7 @@ $('playerPlay')?.addEventListener('click', togglePlay);
 $('playerPrev')?.addEventListener('click', prevTrack);
 $('playerNext')?.addEventListener('click', () => nextTrack(false));
 $('playerShuffle')?.addEventListener('click', () => toggleSetting('shuffle'));
-$('playerRepeat')?.addEventListener('click', toggleRepeatOne);
+$('playerRepeat')?.addEventListener('click', cycleRepeatMode);
 $('playerLike')?.addEventListener('click', () => { if (state.current) toggleLike(state.current); });
 $('playerLyrics')?.addEventListener('click', () => openLyrics(state.current));
 $('playerAdd')?.addEventListener('click', () => openAddToPlaylist(state.current));
@@ -2155,11 +2350,18 @@ $('settingsBack')?.addEventListener('click', closeSettings);
 })();
 
 document.addEventListener('visibilitychange', () => {
-  if (document.hidden) flushListen();
-  else pauseScreenLottie();
+  if (document.hidden) {
+    flushListen();
+    crystalCtl?.pause?.();
+  } else {
+    pauseScreenLottie();
+    crystalWake();
+  }
 });
 
 window.addEventListener('pagehide', flushListen);
+window.addEventListener('scroll', updateTopScrolled, { passive: true });
+window.addEventListener('resize', updateTopScrolled, { passive: true });
 
 setInterval(() => {
   if (!audio.paused && state.current) {
@@ -2211,44 +2413,87 @@ function renderCrystalMesh(rotationX = 0, rotationY = 0) {
   ctx.lineJoin = 'round';
   for (const face of rendered) {
     const [a, b, c] = face.points;
-    const glow = Math.round(75 + face.light * 150);
+    const tone = Math.round(150 + face.light * 84);
     const gradient = ctx.createLinearGradient(a.x, a.y, c.x, c.y);
     if (dark) {
-      gradient.addColorStop(0, 'rgba(230,250,255,' + (0.62 + face.light * 0.30) + ')');
-      gradient.addColorStop(0.52, 'rgba(74,' + glow + ',230,0.88)');
-      gradient.addColorStop(1, 'rgba(18,70,145,0.92)');
+      gradient.addColorStop(0, 'rgba(248,250,253,' + (0.58 + face.light * 0.34) + ')');
+      gradient.addColorStop(0.5, 'rgba(' + tone + ',' + (tone + 5) + ',' + (tone + 14) + ',0.9)');
+      gradient.addColorStop(1, 'rgba(38,44,54,0.94)');
     } else {
       gradient.addColorStop(0, 'rgba(255,255,255,0.98)');
-      gradient.addColorStop(0.55, 'rgba(' + glow + ',' + (glow + 8) + ',' + (glow + 18) + ',0.96)');
-      gradient.addColorStop(1, 'rgba(65,91,125,0.92)');
+      gradient.addColorStop(0.55, 'rgba(' + (tone - 20) + ',' + (tone - 14) + ',' + (tone - 4) + ',0.95)');
+      gradient.addColorStop(1, 'rgba(74,82,94,0.9)');
     }
     ctx.beginPath();
     ctx.moveTo(a.x, a.y); ctx.lineTo(b.x, b.y); ctx.lineTo(c.x, c.y); ctx.closePath();
     ctx.fillStyle = gradient;
     ctx.fill();
-    ctx.strokeStyle = dark ? 'rgba(220,248,255,0.68)' : 'rgba(255,255,255,0.92)';
+    ctx.strokeStyle = dark ? 'rgba(246,249,255,0.68)' : 'rgba(255,255,255,0.94)';
     ctx.lineWidth = 1.35;
     ctx.stroke();
   }
   ctx.restore();
 }
 
+let crystalCtl = null;
+
+function crystalWake() {
+  if (crystalCtl) crystalCtl.wake();
+  else renderCrystalMesh();
+}
+
 function setupCrystalControl() {
   const wrap = qs('.crystal-wrap');
-  if (!wrap || wrap.dataset.dragReady === '1') return;
+  if (!wrap) return;
+  if (wrap.dataset.dragReady === '1') { crystalCtl?.wake?.(); return; }
   wrap.dataset.dragReady = '1';
-  let x = -0.12, y = 0, vx = 0, vy = 0, active = false, raf = 0, lastX = 0, lastY = 0;
+  let x = -0.12, y = 0, vx = 0, vy = 0, active = false, raf = 0, lastX = 0, lastY = 0, lastTime = 0;
   const render = () => renderCrystalMesh(x, y);
-  const stop = () => { if (raf) cancelAnimationFrame(raf); raf = 0; };
-  const inertia = () => {
-    if (active) return;
-    x += vx; y += vy; vx *= 0.94; vy *= 0.94;
+  const canAnimate = () => state.settings.anim && !REDUCED && !document.hidden;
+  const isVisible = () => {
+    if (!document.contains(wrap)) return false;
+    const screen = wrap.closest('.screen');
+    return (!screen || screen.classList.contains('on')) && wrap.getClientRects().length > 0;
+  };
+  const stop = () => {
+    if (raf) cancelAnimationFrame(raf);
+    raf = 0;
+    lastTime = 0;
+  };
+  const frame = (ts) => {
+    raf = 0;
+    if (active || !isVisible()) { lastTime = 0; return; }
+    const dt = lastTime ? Math.min(64, Math.max(1, ts - lastTime)) : 16;
+    lastTime = ts;
+    let spinning = false;
+    if (Math.abs(vx) + Math.abs(vy) > 0.00015) {
+      x += vx * dt / 16;
+      y += vy * dt / 16;
+      vx *= 0.94;
+      vy *= 0.94;
+      spinning = true;
+    } else {
+      vx = 0;
+      vy = 0;
+      if (canAnimate()) {
+        y += dt * 0.00018;
+        spinning = true;
+      }
+    }
     render();
-    if (Math.abs(vx) + Math.abs(vy) > 0.0015) raf = requestAnimationFrame(inertia);
-    else { vx = 0; vy = 0; raf = 0; }
+    if (spinning && isVisible()) raf = requestAnimationFrame(frame);
+    else lastTime = 0;
+  };
+  const schedule = () => {
+    if (active || raf || !isVisible()) return;
+    if (!canAnimate() && Math.abs(vx) + Math.abs(vy) <= 0.00015) return;
+    lastTime = 0;
+    raf = requestAnimationFrame(frame);
   };
   wrap.addEventListener('pointerdown', (event) => {
-    active = true; stop(); vx = 0; vy = 0;
+    active = true;
+    stop();
+    vx = 0; vy = 0;
     lastX = event.clientX; lastY = event.clientY;
     wrap.classList.add('dragging');
     try { wrap.setPointerCapture(event.pointerId); } catch {}
@@ -2257,19 +2502,31 @@ function setupCrystalControl() {
     if (!active) return;
     const dx = event.clientX - lastX, dy = event.clientY - lastY;
     lastX = event.clientX; lastY = event.clientY;
-    y += dx * 0.012; x = Math.max(-1.25, Math.min(1.25, x - dy * 0.012));
-    vx = dx * 0.0007; vy = -dy * 0.0007;
+    y += dx * 0.012;
+    x = Math.max(-1.25, Math.min(1.25, x - dy * 0.012));
+    vx = dx * 0.0007;
+    vy = -dy * 0.0007;
     render();
   });
   const release = () => {
     if (!active) return;
-    active = false; wrap.classList.remove('dragging');
-    raf = requestAnimationFrame(inertia);
+    active = false;
+    wrap.classList.remove('dragging');
+    schedule();
   };
   wrap.addEventListener('pointerup', release);
   wrap.addEventListener('pointercancel', release);
   wrap.addEventListener('lostpointercapture', release);
+  crystalCtl = {
+    render,
+    wake() {
+      render();
+      schedule();
+    },
+    pause: stop,
+  };
   render();
+  schedule();
 }
 
 async function boot() {

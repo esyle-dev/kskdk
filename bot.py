@@ -18,6 +18,7 @@ import ast
 import asyncio
 import base64
 from concurrent.futures import ThreadPoolExecutor, as_completed
+import difflib
 import hashlib
 import hmac
 import html
@@ -33,6 +34,7 @@ import subprocess
 import tempfile
 import threading
 import time
+import unicodedata
 import xml.etree.ElementTree as ET
 from collections import deque
 from pathlib import Path
@@ -107,15 +109,23 @@ DISCOGS_BASE_URL = os.getenv("DISCOGS_BASE_URL", "https://api.discogs.com")
 
 # Поисковый «организм»: мягкий/жёсткий дедлайны (сек).
 ORGANISM_SOFT_DEADLINE = float(os.getenv("ORGANISM_SOFT_DEADLINE", "3.0"))
-ORGANISM_HARD_DEADLINE = float(os.getenv("ORGANISM_HARD_DEADLINE", "8.0"))
+ORGANISM_HARD_DEADLINE = float(os.getenv("ORGANISM_HARD_DEADLINE", "8.5"))
 
 # Yandex Music: OAuth-токен + пул российских HTTP(S)-прокси. API отвечает 451
 # с не-RU адресов, поэтому все запросы идут через прокси с фейловером.
 YANDEX_MUSIC_TOKEN = os.getenv("YANDEX_MUSIC_TOKEN", "")
 YANDEX_PROXIES = _proxy_list(os.getenv("YANDEX_PROXIES", ""))
 YANDEX_MUSIC_CLIENT = os.getenv("YANDEX_MUSIC_CLIENT", "YandexMusicAndroid/24023621")
-YANDEX_API_TIMEOUT = float(os.getenv("YANDEX_API_TIMEOUT", "12"))
+YANDEX_API_TIMEOUT = float(os.getenv("YANDEX_API_TIMEOUT", "8"))
+YANDEX_CONNECT_TIMEOUT = float(os.getenv("YANDEX_CONNECT_TIMEOUT", "2.5"))
+YANDEX_PROXY_PROBE_TIMEOUT = float(os.getenv("YANDEX_PROXY_PROBE_TIMEOUT", "2.5"))
+YANDEX_PROBE_TTL = float(os.getenv("YANDEX_PROBE_TTL", "120"))
 YANDEX_PROXY_COOLDOWN = int(os.getenv("YANDEX_PROXY_COOLDOWN", "90"))
+YANDEX_MAX_ATTEMPTS = max(1, int(os.getenv("YANDEX_MAX_ATTEMPTS", "4")))
+YANDEX_CATALOG_PAGE_SIZE = max(10, min(100, int(os.getenv("YANDEX_CATALOG_PAGE_SIZE", "50"))))
+YANDEX_CATALOG_MAX_PAGES = max(1, int(os.getenv("YANDEX_CATALOG_MAX_PAGES", "20")))
+YANDEX_CATALOG_BUDGET = float(os.getenv("YANDEX_CATALOG_BUDGET", "9.0"))
+WEB_SEARCH_HARD_DEADLINE = float(os.getenv("WEB_SEARCH_HARD_DEADLINE", "12.0"))
 
 # VK: неофициальный audio API. Без токена провайдер отключён.
 VK_ACCESS_TOKEN = os.getenv("VK_ACCESS_TOKEN", "")
@@ -149,7 +159,7 @@ STREAM_CACHE_DIR = Path(os.getenv("YM_STREAM_CACHE_DIR", str(BASE_DIR / "stream_
 STREAM_CACHE_TTL = int(os.getenv("YM_STREAM_CACHE_TTL", "604800"))
 _YT_DIRECT_CACHE: dict[str, tuple[str, float]] = {}
 _YT_DIRECT_TTL = int(os.getenv("YM_YT_DIRECT_TTL", "3600"))
-WEB_RESULTS_LIMIT = int(os.getenv("AUDIUS_WEB_RESULTS", os.getenv("YM_WEB_RESULTS", "50")))
+WEB_RESULTS_LIMIT = int(os.getenv("AUDIUS_WEB_RESULTS", os.getenv("YM_WEB_RESULTS", "1000")))
 WEBAPP_SESSION_SECRET = os.getenv("WEBAPP_SESSION_SECRET", "").strip()
 WEBAPP_SESSION_COOKIE = "ymusic_session"
 WEBAPP_SESSION_TTL = 30 * 24 * 60 * 60
@@ -594,6 +604,31 @@ TRACK_META_LOCKS: dict[str, asyncio.Lock] = {}
 TRACK_META_TTL = 8.0
 _SEARCH_INFLIGHT: dict[tuple[str, int], asyncio.Task] = {}
 _CAPS = 512
+
+# Download stage budgets (seconds). Bounded so a dead CDN/proxy cannot hold a
+# user request for minutes; all overridable without editing code.
+FFMPEG_TIMEOUT = float(os.getenv("YM_FFMPEG_TIMEOUT", "75"))
+HTTP_DOWNLOAD_TIMEOUT = float(os.getenv("YM_HTTP_DOWNLOAD_TIMEOUT", "45"))
+YTDLP_TIMEOUT = float(os.getenv("YM_YTDLP_TIMEOUT", "120"))
+FAST_ALT_DURATION_TOLERANCE_MS = int(os.getenv("FAST_ALT_DURATION_TOLERANCE_MS", "10000"))
+DYDKI_DIRECT_TIMEOUT = float(os.getenv("DYDKI_DIRECT_TIMEOUT", "4"))
+DYDKI_READER_TIMEOUT = float(os.getenv("DYDKI_READER_TIMEOUT", "8"))
+DYDKI_LOOKUP_BUDGET = float(os.getenv("DYDKI_LOOKUP_BUDGET", "10"))
+
+
+def _is_timeout_error(exc: BaseException | None) -> bool:
+    """True for socket/subprocess/deadline timeouts, including wrapped causes."""
+    seen: set[int] = set()
+    cur: BaseException | None = exc
+    while cur is not None and id(cur) not in seen:
+        seen.add(id(cur))
+        if isinstance(cur, (TimeoutError, asyncio.TimeoutError, subprocess.TimeoutExpired, requests.exceptions.Timeout)):
+            return True
+        text = str(cur).lower()
+        if any(marker in text for marker in ("timed out", "timeout", "бюджет запроса", "бюджет поиска")):
+            return True
+        cur = cur.__cause__ or cur.__context__
+    return False
 
 
 def _cache_put(store: dict, key: str, value, ttl: int) -> None:
@@ -2118,10 +2153,128 @@ class DiscogsClient:
         return out
 
 
+_RU_TRANSLIT = {
+    "а": "a", "б": "b", "в": "v", "г": "g", "д": "d", "е": "e", "ё": "e",
+    "ж": "zh", "з": "z", "и": "i", "й": "i", "к": "k", "л": "l", "м": "m",
+    "н": "n", "о": "o", "п": "p", "р": "r", "с": "s", "т": "t", "у": "u",
+    "ф": "f", "х": "h", "ц": "c", "ч": "ch", "ш": "sh", "щ": "shch",
+    "ъ": "", "ы": "y", "ь": "", "э": "e", "ю": "u", "я": "a",
+}
+
+
+def _translit_ru(text: str) -> str:
+    """Cyrillic -> Latin key used for artist matching and query variants."""
+    out = []
+    for ch in str(text or ""):
+        low = ch.lower()
+        if low in _RU_TRANSLIT:
+            repl = _RU_TRANSLIT[low]
+            out.append(repl.upper() if ch.isupper() and repl else repl)
+        else:
+            out.append(ch)
+    return "".join(out)
+
+
+def _artist_compact(value) -> str:
+    text = unicodedata.normalize("NFKC", str(value or "")).casefold()
+    text = "".join(ch for ch in text if not unicodedata.combining(ch))
+    text = text.replace("&", " and ")
+    text = re.sub(r"[^\w\s]+", " ", text, flags=re.UNICODE)
+    return re.sub(r"\s+", " ", text).strip()
+
+
+def _artist_key(value) -> str:
+    raw = _artist_compact(value)
+    if not raw:
+        return ""
+    translit = _artist_compact(_translit_ru(raw))
+    # Simplified transliteration: kh->h, ts->c, yu->u, ya->a, yo->e, shch->sh.
+    simplified = translit
+    for old, new in (("shch", "sh"), ("kh", "h"), ("ts", "c"), ("yu", "u"), ("ya", "a"), ("yo", "e"), ("ph", "f")):
+        simplified = simplified.replace(old, new)
+    return re.sub(r"[^\w]+", "", simplified, flags=re.UNICODE)
+
+
+def _artist_names(artist: dict) -> list[str]:
+    if not isinstance(artist, dict):
+        return []
+    names = []
+    if artist.get("name"):
+        names.append(str(artist["name"]))
+    for key in ("aliases", "alternativeNames", "otherNames"):
+        for alias in artist.get(key) or []:
+            if isinstance(alias, str):
+                names.append(alias)
+            elif isinstance(alias, dict):
+                for field in ("name", "alias", "title"):
+                    if alias.get(field):
+                        names.append(str(alias[field]))
+    return list(dict.fromkeys(n for n in names if str(n).strip()))
+
+
+def _artist_match_score(query: str, candidate: str) -> tuple[float, str]:
+    qraw = _artist_compact(query)
+    craw = _artist_compact(candidate)
+    if not qraw or not craw:
+        return 0.0, ""
+    if qraw == craw:
+        return 1.0, "exact"
+    qkey = _artist_key(query)
+    ckey = _artist_key(candidate)
+    if qkey and qkey == ckey:
+        return 0.97, "translit"
+    if min(len(qkey), len(ckey)) >= 4:
+        ratio = difflib.SequenceMatcher(None, qkey, ckey).ratio()
+        if ratio >= 0.90:
+            return round(ratio, 3), "fuzzy"
+    return 0.0, ""
+
+
+def _match_artist(query: str, artists: list[dict]) -> dict | None:
+    """Pick an artist only when match is exact/alias/translit or a clear fuzzy typo."""
+    candidates = []
+    for order, artist in enumerate(artists or []):
+        if not isinstance(artist, dict) or artist.get("id") is None:
+            continue
+        canonical = str(artist.get("name") or "")
+        best = (0.0, "", "")
+        for name in _artist_names(artist):
+            score, kind = _artist_match_score(query, name)
+            if not score:
+                continue
+            is_alias = bool(canonical) and _artist_compact(name) != _artist_compact(canonical)
+            if kind == "exact" and is_alias:
+                kind = "alias"
+            if score > best[0] or (score == best[0] and kind == "exact"):
+                best = (score, kind, name)
+        if best[0]:
+            candidates.append((best[0], best[1], order, artist, best[2]))
+    if not candidates:
+        return None
+    candidates.sort(key=lambda item: (-item[0], item[2]))
+    top = candidates[0]
+    if top[1] == "fuzzy":
+        if top[0] < 0.90:
+            return None
+        rival = next(
+            (item for item in candidates[1:] if str(item[3].get("id")) != str(top[3].get("id"))),
+            None,
+        )
+        if rival is not None and rival[0] >= top[0] - 0.04:
+            return None
+    return {
+        "artist": top[3],
+        "kind": top[1],
+        "score": top[0],
+        "matched_name": top[4],
+    }
+
+
 class YandexMusicClient:
-    """Yandex Music через пул RU-прокси: поиск, волна и полные MP3."""
+    """Yandex Music через пул RU-прокси: поиск, каталог артиста, волна и MP3."""
 
     name = "yandex"
+    search_enabled = True
 
     def __init__(self, token: str, proxies: list[str] | None = None,
                  base_url: str = "https://api.music.yandex.net"):
@@ -2129,11 +2282,15 @@ class YandexMusicClient:
         self.base_url = base_url.rstrip("/")
         self.proxies = list(proxies or [])
         self._lock = threading.Lock()
+        self._probe_lock = threading.Lock()
+        self._last_probe = 0.0
+        self._proxy_order = {proxy: idx for idx, proxy in enumerate(self.proxies)}
         self._state = {
-            proxy: {"latency": 0.0, "fail_until": 0.0, "fails": 0}
+            proxy: {"latency": 0.0, "fail_until": 0.0, "fails": 0, "ok": False, "checked": 0.0}
             for proxy in self.proxies
         }
         self._sessions: dict[str, requests.Session] = {}
+        self._thread_local = threading.local()
         self._library_clients: dict[str | None, object] = {}
         self.headers = {
             "Accept": "application/json",
@@ -2141,6 +2298,11 @@ class YandexMusicClient:
             "X-Yandex-Music-Client": YANDEX_MUSIC_CLIENT,
             "Authorization": f"OAuth {token}",
         }
+
+    def _proxy_label(self, proxy: str | None) -> str:
+        if proxy is None:
+            return "direct"
+        return f"proxy#{self._proxy_order.get(proxy, '?')}"
 
     def _library_client(self, proxy: str | None):
         """Синхронный клиент yandex_music, привязанный к одному прокси."""
@@ -2157,9 +2319,12 @@ class YandexMusicClient:
         return client
 
     def _library_call(self, func):
-        """Вызов библиотеки с фейловером по пулу прокси."""
+        """Вызов библиотеки с ограниченным фейловером (не более 2 попыток)."""
         last_error: Exception | None = None
-        for proxy in self._ordered_proxies() or [None]:
+        candidates = self._candidate_proxies()[: min(2, YANDEX_MAX_ATTEMPTS)]
+        if not candidates:
+            raise ProviderError("Yandex Music library: нет доступных прокси")
+        for proxy in candidates:
             started = time.monotonic()
             try:
                 result = func(self._library_client(proxy))
@@ -2174,16 +2339,89 @@ class YandexMusicClient:
 
     def _session(self, proxy: str | None) -> requests.Session:
         key = proxy or ""
-        with self._lock:
-            session = self._sessions.get(key)
-            if session is None:
-                session = requests.Session()
-                session.trust_env = False
-                session.headers.update(self.headers)
-                if proxy:
-                    session.proxies.update({"http": proxy, "https": proxy})
-                self._sessions[key] = session
-            return session
+        sessions = getattr(self._thread_local, "sessions", None)
+        if sessions is None:
+            sessions = {}
+            self._thread_local.sessions = sessions
+        session = sessions.get(key)
+        if session is None:
+            session = requests.Session()
+            session.trust_env = False
+            session.headers.update(self.headers)
+            if proxy:
+                session.proxies.update({"http": proxy, "https": proxy})
+            sessions[key] = session
+        return session
+
+    def _probe_one(self, proxy: str | None, timeout: float) -> bool:
+        started = time.monotonic()
+        session = requests.Session()
+        session.trust_env = False
+        session.headers.update(self.headers)
+        if proxy:
+            session.proxies.update({"http": proxy, "https": proxy})
+        try:
+            resp = session.get(
+                self.base_url + "/search",
+                params={"text": "a", "type": "artist", "page": 0, "page-size": 1},
+                timeout=(min(1.5, timeout), timeout),
+                allow_redirects=True,
+            )
+            if resp.status_code == 451:
+                self._mark_failed(proxy, 300)
+                return False
+            if resp.status_code >= 400:
+                self._mark_failed(proxy)
+                return False
+            payload = resp.json()
+            if not isinstance(payload, dict) or "result" not in payload:
+                self._mark_failed(proxy)
+                return False
+            self._mark_ok(proxy, time.monotonic() - started)
+            return True
+        except Exception:
+            self._mark_failed(proxy)
+            return False
+        finally:
+            try:
+                session.close()
+            except Exception:
+                pass
+
+    def _probe_proxies(self, force: bool = False) -> None:
+        if not self.proxies:
+            self._last_probe = time.monotonic()
+            return
+        now = time.monotonic()
+        if not force and self._last_probe and now - self._last_probe < YANDEX_PROBE_TTL:
+            return
+        with self._probe_lock:
+            now = time.monotonic()
+            if not force and self._last_probe and now - self._last_probe < YANDEX_PROBE_TTL:
+                return
+            workers = min(16, max(1, len(self.proxies)))
+            with ThreadPoolExecutor(max_workers=workers) as pool:
+                futures = {
+                    pool.submit(self._probe_one, proxy, YANDEX_PROXY_PROBE_TIMEOUT): proxy
+                    for proxy in self.proxies
+                }
+                try:
+                    for future in as_completed(futures, timeout=YANDEX_PROXY_PROBE_TIMEOUT + 1.5):
+                        try:
+                            future.result()
+                        except Exception:
+                            pass
+                except Exception:
+                    pass
+                for future in futures:
+                    if future.done():
+                        try:
+                            future.result()
+                        except Exception:
+                            pass
+            self._last_probe = time.monotonic()
+            healthy = sum(1 for p in self.proxies if self._state[p]["ok"] and self._state[p]["fail_until"] <= time.time())
+            log.info("Yandex Music: проверено прокси %s, доступно %s", len(self.proxies), healthy)
 
     def _ordered_proxies(self) -> list[str]:
         now = time.time()
@@ -2195,6 +2433,7 @@ class YandexMusicClient:
             ready.sort(key=lambda proxy: (
                 self._state[proxy]["latency"] or 99.0,
                 self._state[proxy]["fails"],
+                self._proxy_order.get(proxy, 999),
             ))
             if ready:
                 return ready
@@ -2206,17 +2445,42 @@ class YandexMusicClient:
                 ),
             )
 
+    def _candidate_proxies(self) -> list[str | None]:
+        if not self.proxies:
+            return [None] if not getattr(self, "_no_direct", False) else []
+        now = time.monotonic()
+        with self._lock:
+            has_ready = any(
+                self._state[p]["fail_until"] <= time.time()
+                for p in self.proxies
+            )
+        if not self._last_probe or now - self._last_probe >= YANDEX_PROBE_TTL:
+            self._probe_proxies()
+        elif not has_ready and now - self._last_probe >= 15:
+            self._probe_proxies(force=True)
+        ready = [
+            proxy for proxy in self._ordered_proxies()
+            if self._state[proxy]["fail_until"] <= time.time()
+        ]
+        if not ready:
+            return []
+        return ready[:YANDEX_MAX_ATTEMPTS]
+
     def _mark_failed(self, proxy: str | None, cooldown: int | None = None) -> None:
         if not proxy:
             return
         with self._lock:
             state = self._state[proxy]
             state["fails"] += 1
+            state["ok"] = False
             state["fail_until"] = time.time() + (cooldown or YANDEX_PROXY_COOLDOWN)
 
     def download_proxy(self) -> str | None:
-        proxies = self._ordered_proxies()
-        return proxies[0] if proxies else None
+        candidates = self._candidate_proxies()
+        for proxy in candidates:
+            if proxy:
+                return proxy
+        return None
 
     def _mark_ok(self, proxy: str | None, elapsed: float) -> None:
         if not proxy:
@@ -2225,131 +2489,335 @@ class YandexMusicClient:
             state = self._state[proxy]
             state["latency"] = elapsed if not state["latency"] else state["latency"] * 0.7 + elapsed * 0.3
             state["fails"] = 0
+            state["ok"] = True
+            state["checked"] = time.time()
             state["fail_until"] = 0.0
 
-    def _get(self, url: str, params: dict | None = None, timeout: float | None = None):
-        proxies = self._ordered_proxies() or [None]
+    def _get(self, url: str, params: dict | None = None, timeout: float | None = None,
+             deadline: float | None = None):
+        candidates = self._candidate_proxies()
+        if not candidates:
+            raise ProviderError("Yandex Music: нет доступных прокси")
         last_error: Exception | None = None
-        for proxy in proxies:
+        read_timeout = float(timeout or YANDEX_API_TIMEOUT)
+        for proxy in candidates:
+            budget = read_timeout
+            if deadline is not None:
+                left = deadline - time.monotonic()
+                if left <= 0.15:
+                    last_error = TimeoutError("Yandex Music: бюджет запроса исчерпан")
+                    break
+                budget = min(read_timeout, max(0.25, left))
             started = time.monotonic()
             try:
                 response = self._session(proxy).get(
                     url,
                     params=params,
-                    timeout=(4, timeout or YANDEX_API_TIMEOUT),
+                    timeout=(min(YANDEX_CONNECT_TIMEOUT, budget), budget),
                     allow_redirects=True,
                 )
                 if response.status_code == 451:
                     self._mark_failed(proxy, 300)
                     last_error = ProviderError("Yandex Music: регион недоступен")
                     continue
+                if response.status_code in (401, 403):
+                    self._mark_failed(proxy, 60)
+                    last_error = ProviderError(f"Yandex Music: HTTP {response.status_code}")
+                    continue
+                if 400 <= response.status_code < 500:
+                    raise ProviderError(f"Yandex Music: HTTP {response.status_code}")
+                if response.status_code >= 500:
+                    self._mark_failed(proxy)
+                    last_error = ProviderError(f"Yandex Music: HTTP {response.status_code}")
+                    continue
                 response.raise_for_status()
                 self._mark_ok(proxy, time.monotonic() - started)
                 return response
+            except ProviderError:
+                raise
             except Exception as e:
                 last_error = e
                 self._mark_failed(proxy)
-        raise ProviderError(f"Yandex Music: все прокси недоступны ({last_error})")
+        raise ProviderError(f"Yandex Music: все прокси недоступны ({last_error})") from last_error
 
-    def _request(self, path: str, params: dict | None = None):
-        response = self._get(self.base_url + path, params=params)
+    def _request(self, path: str, params: dict | None = None, timeout: float | None = None,
+                 deadline: float | None = None):
+        response = self._get(self.base_url + path, params=params, timeout=timeout, deadline=deadline)
         try:
             return response.json()
         except ValueError as e:
             raise ProviderError(f"Yandex Music: некорректный JSON: {e}") from e
 
-    def search(self, query: str, limit: int = 10) -> list[dict]:
-        """Поиск треков: объединяем выдачу библиотеки и REST, если первая неполная."""
-        target = max(1, min(limit, 50))
+    def _artist_variants(self, query: str) -> list[str]:
+        raw = str(query or "").strip()
+        if not raw:
+            return []
+        variants = [raw]
+        has_cyr = bool(re.search(r"[а-яё]", raw, re.I))
+        if has_cyr:
+            translit = _translit_ru(raw)
+            if _artist_compact(translit) != _artist_compact(raw):
+                variants.append(translit)
+        return list(dict.fromkeys(v for v in variants if v))[:2]
 
-        def run(client):
-            result = client.search(query, type_="track")
-            tracks = result.tracks.results if result and result.tracks else []
-            return list(tracks or [])
-
-        raw_tracks = []
-        try:
-            raw_tracks = self._library_call(run)
-        except Exception as exc:
-            log.warning("Yandex library search failed, fallback to REST: %s", exc)
-
-        # yandex_music иногда возвращает только первую короткую порцию.
-        # REST API позволяет запросить до 50 результатов; дополняем, а не заменяем.
-        if len(raw_tracks) < target:
+    def _resolve_artist(self, query: str) -> dict | None:
+        seen_ids = set()
+        rows: list[dict] = []
+        for variant in self._artist_variants(query):
             try:
                 payload = self._request("/search", {
-                    "text": query,
-                    "type": "track",
+                    "text": variant,
+                    "type": "artist",
                     "page": 0,
-                    "page-size": target,
+                    "page-size": 10,
                 })
-                rest_tracks = (((payload.get("result") or {}).get("tracks") or {}).get("results") or [])
-                known = {
-                    str(getattr(item, "id", None) or (item.get("id") if isinstance(item, dict) else ""))
-                    for item in raw_tracks
-                }
-                raw_tracks.extend(
-                    item for item in rest_tracks
-                    if str(item.get("id") or "") not in known
-                )
             except Exception as exc:
-                log.info("Yandex REST search supplement failed: %s", exc)
+                log.info("Yandex artist lookup failed (%s): %s", variant[:40], exc)
+                continue
+            result = payload.get("result") or {}
+            artist_rows = (((result.get("artists") or {}).get("results")) or [])
+            for row in artist_rows:
+                if not isinstance(row, dict) or row.get("id") is None:
+                    continue
+                rid = str(row.get("id"))
+                if rid in seen_ids:
+                    continue
+                seen_ids.add(rid)
+                rows.append(row)
+            match = _match_artist(query, rows)
+            if match is not None:
+                return match
+        return None
 
-        # Если запрос совпадает с именем артиста, дополняем обычный поиск его каталогом.
-        # Не используем нечёткие совпадения: это защищает поиск трека от чужих дискографий.
-        artist_catalog: list[dict] = []
+    @staticmethod
+    def _extract_track_rows(payload: dict) -> tuple[list[dict], int, dict]:
+        """Поддерживает и /artists/{id}/tracks (result.tracks=[]), и /search (result.tracks.results=[])."""
+        result = (payload or {}).get("result") or {}
+        container = result.get("tracks")
+        source = container
+        pager = result.get("pager") or {}
+        nested_total = 0
+        if isinstance(container, dict):
+            source = container.get("results") or container.get("items") or []
+            pager = container.get("pager") or result.get("pager") or pager
+            nested_total = container.get("total") or 0
+        raw_items = list(source or []) if isinstance(source, (list, tuple)) else []
+        # Иногда /search кладёт единственный лучший трек в result.best.result.
+        best = result.get("best")
+        if isinstance(best, dict) and isinstance(best.get("result"), dict):
+            best_track = best["result"]
+            if best_track.get("id") and not any(str(x.get("id") if isinstance(x, dict) else "") == str(best_track.get("id")) for x in raw_items):
+                raw_items.insert(0, best_track)
+        rows = []
+        seen = set()
+        for item in raw_items:
+            raw = item.get("track") if isinstance(item, dict) and isinstance(item.get("track"), dict) else item
+            if not isinstance(raw, dict) or not raw.get("id"):
+                continue
+            rid = str(raw.get("id"))
+            if rid in seen:
+                continue
+            seen.add(rid)
+            rows.append(raw)
         try:
-            artist_payload = self._request("/search", {
-                "text": query,
-                "type": "artist",
-                "page": 0,
-                "page-size": 5,
-            })
-            artist_rows = (((artist_payload.get("result") or {}).get("artists") or {}).get("results") or [])
-            query_norm = _norm_text(query)
-            exact_artists = [
-                artist for artist in artist_rows
-                if isinstance(artist, dict)
-                and artist.get("id") is not None
-                and _norm_text(artist.get("name") or "") == query_norm
-            ][:1]
-            for artist in exact_artists:
-                artist_id = str(artist["id"])
-                for page in range(2):
-                    catalog = self._request(
-                        f"/artists/{artist_id}/tracks",
-                        {"page": page, "page-size": 50},
-                    )
-                    catalog_rows = ((catalog.get("result") or {}).get("tracks") or [])
-                    if not catalog_rows:
-                        break
-                    for item in catalog_rows:
-                        raw = item.get("track") if isinstance(item, dict) and isinstance(item.get("track"), dict) else item
-                        if isinstance(raw, dict) and raw.get("id"):
-                            artist_catalog.append(raw)
-                    pager = (catalog.get("result") or {}).get("pager") or {}
-                    total = int(pager.get("total") or 0)
-                    if total and (page + 1) * 50 >= total:
-                        break
-        except Exception as exc:
-            log.info("Yandex artist catalog search failed: %s", exc)
-        if artist_catalog:
-            raw_tracks = artist_catalog + raw_tracks
+            total = int(
+                pager.get("total") or nested_total or result.get("total")
+                or (container.get("total") if isinstance(container, dict) else 0)
+                or len(rows)
+            )
+        except (TypeError, ValueError):
+            total = len(rows)
+        return rows, total, pager
 
+    def _fetch_artist_catalog(self, artist_id: str, budget: float,
+                              max_pages: int) -> dict:
+        started = time.monotonic()
+        deadline = started + max(0.5, budget)
+        page_size = YANDEX_CATALOG_PAGE_SIZE
+        first = self._request(
+            f"/artists/{artist_id}/tracks",
+            {"page": 0, "page-size": page_size},
+            timeout=max(2.0, min(YANDEX_API_TIMEOUT, deadline - time.monotonic())),
+            deadline=deadline,
+        )
+        first_rows, total, _pager = self._extract_track_rows(first)
+        if total <= 0 and len(first_rows) >= page_size:
+            total = len(first_rows) + page_size
+        expected_pages = max(1, (total + page_size - 1) // page_size) if total else 1
+        pages_to_load = min(expected_pages, max_pages)
+        collected: list[dict] = []
+        seen_ids: set[str] = set()
+        loaded_pages: set[int] = set()
+        errors: list[str] = []
+
+        def add_rows(rows: list[dict]) -> None:
+            for row in rows:
+                tid = str(row.get("id") or "")
+                if not tid or tid in seen_ids:
+                    continue
+                seen_ids.add(tid)
+                collected.append(row)
+
+        add_rows(first_rows)
+        loaded_pages.add(0)
+        remaining = list(range(1, pages_to_load))
+        if remaining:
+            def fetch_page(page: int) -> tuple[int, dict]:
+                left = max(0.5, deadline - time.monotonic())
+                payload = self._request(
+                    f"/artists/{artist_id}/tracks",
+                    {"page": page, "page-size": page_size},
+                    timeout=max(1.5, min(YANDEX_API_TIMEOUT, left)),
+                    deadline=deadline,
+                )
+                return page, payload
+
+            pool = ThreadPoolExecutor(max_workers=min(4, len(remaining)))
+            futures = {pool.submit(fetch_page, page): page for page in remaining}
+            try:
+                wait_for = max(0.05, deadline - time.monotonic())
+                for future in as_completed(futures, timeout=wait_for):
+                    page = futures[future]
+                    try:
+                        _, payload = future.result()
+                    except Exception as exc:
+                        errors.append(str(exc))
+                        log.info("Yandex catalog page %s failed: %s", page, exc)
+                        continue
+                    rows, _page_total, _ = self._extract_track_rows(payload)
+                    add_rows(rows)
+                    loaded_pages.add(page)
+            except Exception:
+                errors.append("catalog deadline exceeded")
+            finally:
+                try:
+                    pool.shutdown(wait=False, cancel_futures=True)
+                except TypeError:
+                    pool.shutdown(wait=False)
+
+        complete = bool(total) and len(loaded_pages) >= expected_pages and not errors
+        if not total:
+            complete = bool(loaded_pages) and not errors and len(first_rows) < page_size
+        limited_reason = ""
+        if expected_pages > max_pages:
+            limited_reason = "page_cap"
+        elif not complete:
+            limited_reason = "deadline" if any("deadline" in e or "timed out" in e.lower() or "бюджет" in e.lower() for e in errors) else "partial_fetch"
+        return {
+            "tracks": collected,
+            "total": int(total or len(collected)),
+            "fetched": len(collected),
+            "complete": complete,
+            "pages_loaded": len(loaded_pages),
+            "pages_expected": expected_pages,
+            "pages_requested": min(expected_pages, max_pages),
+            "limited_reason": limited_reason or None,
+        }
+
+    def _search_general(self, query: str, limit: int) -> list[dict]:
+        target = max(1, min(limit, 50))
+        payload = self._request("/search", {
+            "text": query,
+            "type": "track",
+            "page": 0,
+            "page-size": target,
+        })
+        rows, _total, _pager = self._extract_track_rows(payload)
         out: list[dict] = []
         seen: set[str] = set()
-        for raw in raw_tracks:
-            track = self._normalize_library_track(raw) if not isinstance(raw, dict) else self._normalize(raw)
-            if not track or not track["playable"]:
+        for raw in rows:
+            track = self._normalize(raw)
+            if not track or not track.get("playable"):
                 continue
-            key = str(track.get("id") or "")
-            if key in seen:
+            tid = str(track.get("id") or "")
+            if tid in seen:
                 continue
-            seen.add(key)
+            seen.add(tid)
             out.append(track)
-            if len(out) >= target:
-                break
         return out
+
+    def search_detailed(self, query: str, limit: int = 10) -> dict:
+        """REST-only search. Returns tracks plus artist catalog metadata."""
+        target = max(1, min(int(limit or 10), 1000))
+        meta: dict = {"kind": "tracks", "artist": None}
+        started = time.monotonic()
+        match = None
+        try:
+            match = self._resolve_artist(query)
+        except Exception as exc:
+            log.info("Yandex artist resolve failed: %s", exc)
+        if match is not None:
+            artist = match["artist"]
+            artist_id = str(artist["id"])
+            artist_name = _clean_text(artist.get("name") or query)
+            try:
+                catalog = self._fetch_artist_catalog(
+                    artist_id,
+                    budget=YANDEX_CATALOG_BUDGET,
+                    max_pages=YANDEX_CATALOG_MAX_PAGES,
+                )
+            except Exception as exc:
+                log.info("Yandex artist catalog fetch failed: %s", exc)
+                catalog = {
+                    "tracks": [], "total": 0, "fetched": 0, "complete": False,
+                    "pages_loaded": 0, "pages_expected": 0,
+                    "limited_reason": "catalog_error",
+                }
+            tracks: list[dict] = []
+            seen: set[str] = set()
+            for idx, raw in enumerate(catalog.get("tracks") or []):
+                track = self._normalize(raw)
+                if not track or not track.get("playable"):
+                    continue
+                tid = str(track.get("id") or "")
+                if not tid or tid in seen:
+                    continue
+                seen.add(tid)
+                track["_artist_catalog"] = True
+                track["_artist_id"] = artist_id
+                track["_artist_catalog_rank"] = idx
+                tracks.append(track)
+            artist_meta = {
+                "id": artist_id,
+                "name": artist_name,
+                "aliases": _artist_names(artist)[:12],
+                "query": query,
+                "match": match.get("kind") or "exact",
+                "matched_name": match.get("matched_name") or artist_name,
+                "catalog_total": int(catalog.get("total") or 0),
+                "catalog_fetched": int(catalog.get("fetched") or 0),
+                "catalog_returned": min(len(tracks), target),
+                "catalog_complete": bool(catalog.get("complete")),
+                "limited_reason": catalog.get("limited_reason") or None,
+                "pages_loaded": int(catalog.get("pages_loaded") or 0),
+                "pages_expected": int(catalog.get("pages_expected") or 0),
+                "pages_requested": int(catalog.get("pages_requested") or 0),
+            }
+            if tracks:
+                log.info(
+                    "Yandex artist %s (%s): fetched=%s total=%s complete=%s pages=%s/%s in %.2fs",
+                    artist_name[:50], artist_id, artist_meta["catalog_fetched"],
+                    artist_meta["catalog_total"], artist_meta["catalog_complete"],
+                    artist_meta["pages_loaded"], artist_meta["pages_expected"],
+                    time.monotonic() - started,
+                )
+                meta = {"kind": "artist", "artist": artist_meta}
+                return {"tracks": tracks[:target], "meta": meta}
+            meta = {"kind": "tracks", "artist": artist_meta}
+
+        try:
+            tracks = self._search_general(query, target)
+        except Exception as exc:
+            log.info("Yandex track search failed: %s", exc)
+            tracks = []
+        log.info(
+            "Yandex track search %r: %s results in %.2fs",
+            query[:60], len(tracks), time.monotonic() - started,
+        )
+        return {"tracks": tracks, "meta": meta}
+
+    def search(self, query: str, limit: int = 10) -> list[dict]:
+        return self.search_detailed(query, limit).get("tracks") or []
 
     def _normalize_library_track(self, raw) -> dict | None:
         """Track из yandex_music -> единый dict бота."""
@@ -2487,38 +2955,14 @@ class YandexMusicClient:
                 out.append(track)
         return out
 
-    def resolve_stream(self, track: dict) -> str | None:
-        track_id = str(track.get("id") or "")
-        if not track_id:
-            return None
-        try:
-            def run(client):
-                items = client.tracks([track_id]) or []
-                if not items:
-                    return None
-                infos = items[0].get_download_info(get_direct_links=True) or []
-                mp3 = [
-                    info for info in infos
-                    if getattr(info, "codec", "") == "mp3"
-                    and not getattr(info, "preview", False)
-                    and getattr(info, "direct_link", None)
-                ]
-                if not mp3:
-                    return None
-                best = max(mp3, key=lambda info: int(getattr(info, "bitrate_in_kbps", 0) or 0))
-                return str(best.direct_link)
-            direct = self._library_call(run)
-            if direct:
-                return direct
-        except Exception as exc:
-            log.info("Yandex library resolve failed, fallback to REST: %s", exc)
+    def _resolve_stream_rest(self, track_id: str) -> str | None:
         try:
             payload = self._request(f"/tracks/{track_id}/download-info")
         except Exception as e:
             log.info("Yandex Music download-info failed: %s", e)
             return None
         items = payload.get("result") or []
-        mp3 = [x for x in items if x.get("codec") == "mp3"]
+        mp3 = [x for x in items if isinstance(x, dict) and x.get("codec") == "mp3"]
         full = [x for x in mp3 if not x.get("preview")]
         chosen = full or mp3
         if not chosen:
@@ -2544,20 +2988,76 @@ class YandexMusicClient:
             log.info("Yandex Music stream resolve failed: %s", e)
             return None
 
+    def resolve_stream(self, track: dict) -> str | None:
+        track_id = str(track.get("id") or "")
+        if not track_id:
+            return None
+        # REST-first: библиотека yandex_music инициализируется медленно и не
+        # должна добавлять секунды к каждому скачиванию.
+        direct = self._resolve_stream_rest(track_id)
+        if direct:
+            return direct
+        try:
+            def run(client):
+                items = client.tracks([track_id]) or []
+                if not items:
+                    return None
+                infos = items[0].get_download_info(get_direct_links=True) or []
+                mp3 = [
+                    info for info in infos
+                    if getattr(info, "codec", "") == "mp3"
+                    and not getattr(info, "preview", False)
+                    and getattr(info, "direct_link", None)
+                ]
+                if not mp3:
+                    return None
+                best = max(mp3, key=lambda info: int(getattr(info, "bitrate_in_kbps", 0) or 0))
+                return str(best.direct_link)
+            direct = self._library_call(run)
+            if direct:
+                return direct
+        except Exception as exc:
+            log.info("Yandex library resolve failed: %s", exc)
+        return None
+
     def open_audio(self, url: str, range_header: str | None = None):
-        """Открывает поток MP3 через RU-прокси, поддерживая Range."""
-        proxy = self.download_proxy()
+        """Открывает поток MP3 через RU-прокси, поддерживая Range и фейловер."""
+        candidates = self._candidate_proxies()[: min(2, YANDEX_MAX_ATTEMPTS)]
+        if not candidates and not self.proxies:
+            candidates = [None]
+        if not candidates:
+            raise ProviderError("Yandex Music: нет доступных прокси для аудио")
         headers = {"Accept": "*/*", "User-Agent": self.headers["User-Agent"]}
         if range_header:
             headers["Range"] = range_header
-        response = self._session(proxy).get(
-            url, headers=headers, stream=True,
-            timeout=(5, 60), allow_redirects=True,
-        )
-        if response.status_code >= 400:
-            response.close()
-            raise ProviderError(f"Yandex Music: audio HTTP {response.status_code}")
-        return response
+        last_error: Exception | None = None
+        read_timeout = max(30.0, HTTP_DOWNLOAD_TIMEOUT)
+        for proxy in candidates:
+            session = requests.Session()
+            session.trust_env = False
+            session.headers.update(headers)
+            if proxy:
+                session.proxies.update({"http": proxy, "https": proxy})
+            try:
+                response = session.get(
+                    url, stream=True,
+                    timeout=(min(YANDEX_CONNECT_TIMEOUT, 5.0), read_timeout),
+                    allow_redirects=True,
+                )
+                if response.status_code >= 400:
+                    status = response.status_code
+                    response.close()
+                    if status in (403, 451):
+                        self._mark_failed(proxy, 120)
+                    elif status >= 500:
+                        self._mark_failed(proxy)
+                    raise ProviderError(f"Yandex Music: audio HTTP {status}")
+                self._mark_ok(proxy, 0.0)
+                return response
+            except Exception as exc:
+                last_error = exc
+                self._mark_failed(proxy)
+        raise ProviderError(f"Yandex Music: audio недоступно ({last_error})") from last_error
 
     def _normalize(self, raw: dict) -> dict | None:
         if not isinstance(raw, dict) or not raw.get("id"):
@@ -3119,6 +3619,9 @@ class DydkiClient:
     """Dydki.net: популярный MP3-каталог; прямой HTML или Jina Reader при геоблоке."""
 
     name = "dydki"
+    # HTML-поиск Dydki слишком медленный для общего поиска; используем только
+    # как проверенный fallback при скачивании.
+    search_enabled = False
     _BAD = (
         "минус", "караоке", "cover", "remix", "instrumental", "slowed",
         "speed up", "8d", "bass boost", "phonk", "ремикс", "кавер",
@@ -3137,18 +3640,31 @@ class DydkiClient:
             "Referer": "https://dydki.net/",
         })
 
-    def _fetch(self, query: str) -> str:
+    def _fetch(self, query: str, budget: float | None = None) -> str:
+        deadline = (time.monotonic() + budget) if budget is not None else None
         direct = self.base_url + "/?mp3=" + quote(query)
+        direct_timeout = DYDKI_DIRECT_TIMEOUT
+        if budget is not None:
+            direct_timeout = min(direct_timeout, max(0.5, budget))
         try:
-            resp = self.session.get(direct, timeout=6, allow_redirects=True)
+            resp = self.session.get(
+                direct, timeout=(min(2.0, direct_timeout), direct_timeout),
+                allow_redirects=True,
+            )
             if resp.status_code == 200 and 'class="chkd"' in resp.text:
                 return resp.text
         except Exception as e:
             log.info("Dydki direct failed: %s", e)
+        reader_left = DYDKI_READER_TIMEOUT
+        if deadline is not None:
+            reader_left = deadline - time.monotonic()
+            if reader_left <= 0.4:
+                raise TimeoutError("Dydki: бюджет поиска исчерпан")
+        reader_left = min(DYDKI_READER_TIMEOUT, max(0.4, reader_left))
         reader = self.reader_url + "?mp3=" + quote(query)
         resp = self.session.get(
             reader,
-            timeout=40,
+            timeout=(min(2.0, reader_left), reader_left),
             headers={"X-Return-Format": "html", "Accept": "text/html"},
         )
         resp.raise_for_status()
@@ -3156,8 +3672,8 @@ class DydkiClient:
             raise ProviderError("Dydki: не удалось получить HTML с результатами")
         return resp.text
 
-    def search(self, query: str, limit: int = 10) -> list[dict]:
-        html_text = self._fetch(query)
+    def search(self, query: str, limit: int = 10, budget: float | None = None) -> list[dict]:
+        html_text = self._fetch(query, budget=budget)
         tracks = self._parse(html_text, query)
         return tracks[:max(1, min(limit, 20))]
 
@@ -3173,36 +3689,50 @@ class DydkiClient:
         queries = []
         if artist and title:
             queries.append(f"{artist} {title}")
-        if title:
+        if title and (not artist or _norm_text(title) != _norm_text(f"{artist} {title}")):
             queries.append(title)
         best: dict | None = None
         best_score = 0
+        deadline = time.monotonic() + DYDKI_LOOKUP_BUDGET
+        started = time.monotonic()
         for query in queries:
+            left = deadline - time.monotonic()
+            if left <= 0.5:
+                break
             try:
-                tracks = self.search(query, 20)
-            except Exception:
+                tracks = self.search(query, 20, budget=left)
+            except Exception as exc:
+                log.info("Dydki lookup failed in %.2fs: %s", time.monotonic() - started, exc)
                 continue
             for track in tracks:
                 if str(track.get("id")) == str(track_id):
                     return track
                 got_title = _norm_text(track.get("title") or "")
                 got_artist = _norm_text(track.get("artist") or "")
+                got_dur = int(track.get("duration_ms") or 0)
+                if want_dur and got_dur and abs(got_dur - want_dur) > 15000:
+                    continue
                 score = 0
                 if want_title and got_title == want_title:
                     score += 6
                 elif want_title and (want_title in got_title or got_title in want_title):
                     score += 3
-                if want_artist and want_artist in got_artist:
-                    score += 2
-                if want_dur and track.get("duration_ms"):
-                    diff = abs(int(track["duration_ms"]) - want_dur)
+                if want_artist and got_artist:
+                    if want_artist in got_artist or got_artist in want_artist:
+                        score += 2
+                    elif not (set(want_artist.split()) & set(got_artist.split())):
+                        score -= 4
+                if want_dur and got_dur:
+                    diff = abs(got_dur - want_dur)
                     if diff <= 3000:
                         score += 3
-                    elif diff <= 12000:
+                    elif diff <= FAST_ALT_DURATION_TOLERANCE_MS:
                         score += 1
                 if score > best_score:
                     best_score = score
                     best = track
+        if best is not None:
+            log.info("Dydki lookup %.2fs score=%s", time.monotonic() - started, best_score)
         return best if best_score >= 3 else None
 
     def get_tracks(self, track_ids: list[str]) -> list[dict]:
@@ -3407,6 +3937,22 @@ def _init_providers() -> dict:
         log.info("Audius готов")
     except Exception:
         log.exception("Audius недоступен")
+    if YANDEX_MUSIC_TOKEN:
+        try:
+            yandex = YandexMusicClient(YANDEX_MUSIC_TOKEN, YANDEX_PROXIES)
+            providers["yandex"] = yandex
+            log.info("Yandex Music готов (прокси: %s)", len(YANDEX_PROXIES))
+        except Exception:
+            log.exception("Yandex Music недоступен")
+    else:
+        log.warning("YANDEX_MUSIC_TOKEN не задан — Yandex Music отключён")
+    try:
+        dydki = DydkiClient()
+        dydki.search_enabled = False
+        providers["dydki"] = dydki
+        log.info("Dydki готов (fallback скачивания)")
+    except Exception:
+        log.exception("Dydki недоступен")
     try:
         providers["archive"] = InternetArchiveClient()
         log.info("Internet Archive готов")
@@ -3473,11 +4019,12 @@ _LIVE_ALBUM_MARKERS = (
     "live", "concert", "tour", "festival", "broadcast", "manila", "yokohama",
     "bucharest", "copenhagen", "tokyo", "wembley", "santiago", "moscow",
     "new york", "los angeles", "paris", "london", "rio", "1992", "1996",
-    "1997", "1987",
+    "1997", "1987", "концерт", "выступление",
 )
 _COMPILATION_ALBUM_MARKERS = (
     "greatest hits", "best of", "anthology", "collection", "essential",
-    "definitive", "hits", "compilation", "сборник", "лучшее", "избранное",
+    "definitive", "hits", "compilation", "сборник", "сборники", "лучшее",
+    "избранное", "various artists", "разные исполнители", "various",
 )
 
 _GENERIC_ARTISTS = {
@@ -3512,6 +4059,56 @@ def _is_junk_track(track: dict, query: str) -> bool:
     return any(word in text for word in _JUNK_WORDS)
 
 
+def _marker_present(text: str, markers: tuple[str, ...]) -> bool:
+    """Match whole words/phrases so 'live' doesn't fire inside 'Oliver'."""
+    normalized = " " + _norm_text(text) + " "
+    if normalized.strip() == "":
+        return False
+    for marker in markers:
+        needle = _norm_text(marker)
+        if not needle:
+            continue
+        if re.search(r"(?<!\w)" + re.escape(needle) + r"(?!\w)", normalized):
+            return True
+    return False
+
+
+def _is_various_artist(artist: str) -> bool:
+    compact = _norm_text(artist)
+    if not compact:
+        return False
+    if compact in {"various", "v a", "va", "разные исполнители"}:
+        return True
+    return bool(re.search(r"(?<!\w)(various artists?|разные исполнители)(?!\w)", compact))
+
+
+def _artist_matches_track(track_artist, artist_names: list[str]) -> bool:
+    """True when track artist is the resolved artist (including collab segments)."""
+    raw = str(track_artist or "").strip()
+    if not raw:
+        return False
+    names = [str(n).strip() for n in artist_names if str(n or "").strip()]
+    if not names:
+        return True
+    segments = [raw]
+    segments.extend(
+        seg.strip() for seg in re.split(
+            r"\s*(?:,|&|/|;|\bfeat\.?\b|\bft\.?\b|\bwith\b|\bx\b)\s*",
+            raw, flags=re.I,
+        ) if seg.strip()
+    )
+    for name in names:
+        for segment in segments:
+            score, kind = _artist_match_score(name, segment)
+            if kind and score >= 0.90:
+                return True
+            q = _artist_compact(name)
+            c = _artist_compact(segment)
+            if q and c and (c.startswith(q + " ") or q.startswith(c + " ")):
+                return True
+    return False
+
+
 def _score_track(track: dict, query: str) -> int:
     q = _norm_text(query)
     title = _norm_text(track.get("title"))
@@ -3523,6 +4120,10 @@ def _score_track(track: dict, query: str) -> int:
 
     score = _PROVIDER_WEIGHT.get(str(track.get("provider") or ""), 0)
     score += max(0, 24 - int(track.get("_rank") or 0) * 3)
+    if track.get("_artist_catalog"):
+        score += 170
+        catalog_rank = max(0, int(track.get("_artist_catalog_rank") or 0))
+        score += max(0, 18 - catalog_rank // 25)
     tokens = [token for token in q.split() if token]
     title_tokens = set(title.split())
     artist_tokens = set(artist.split())
@@ -3570,13 +4171,13 @@ def _score_track(track: dict, query: str) -> int:
         score -= 30
     # Официальные студийные релизы важнее концертников и сборников.
     # "Various Artists" и компиляции часто подмешивают чужие версии треков.
-    if artist in {"various artists", "разные исполнители", "various", "v a"}:
-        score -= 220
+    if _is_various_artist(artist) or _is_various_artist(album):
+        score -= 260
     if album:
-        if any(marker in album for marker in _LIVE_ALBUM_MARKERS):
-            score -= 110
-        if any(marker in album for marker in _COMPILATION_ALBUM_MARKERS):
-            score -= 230
+        if _marker_present(album, _LIVE_ALBUM_MARKERS):
+            score -= 140
+        if _marker_present(album, _COMPILATION_ALBUM_MARKERS):
+            score -= 380
         if title and (album == title or album.startswith(title + " ") or title in album):
             score += 38
     else:
@@ -3708,13 +4309,37 @@ def _prepare_candidate(raw_track: dict, query: str, idx: int) -> dict | None:
     duration_ms = int(track.get("duration_ms") or 0)
     if duration_ms and duration_ms < 45000:
         return None
-    if _is_junk_track(track, query):
+    if not track.get("_artist_catalog") and _is_junk_track(track, query):
         return None
     return track
 
 
 def _merge_organism(collected: list[dict], query: str, limit: int) -> list[dict]:
-    """Сливает источники: дедуп по ISRC, иначе по названию+исполнителю."""
+    """Сливает источники: дедуп по ID трека, ISRC и названию+исполнителю."""
+    # 0) Один и тот же provider:id не должен попадать в выдачу дважды.
+    unique_collected: list[dict] = []
+    id_index: dict[str, int] = {}
+    for track in collected:
+        tid = track_key(track)
+        if tid and tid in id_index:
+            existing = unique_collected[id_index[tid]]
+            if track.get("_artist_catalog") and not existing.get("_artist_catalog"):
+                existing["_artist_catalog"] = True
+                existing["_artist_id"] = track.get("_artist_id")
+                if track.get("_artist_catalog_rank") is not None:
+                    existing["_artist_catalog_rank"] = track.get("_artist_catalog_rank")
+            elif track.get("_artist_catalog") and existing.get("_artist_catalog"):
+                ranks = [
+                    int(v) for v in (existing.get("_artist_catalog_rank"), track.get("_artist_catalog_rank"))
+                    if v is not None
+                ]
+                if ranks:
+                    existing["_artist_catalog_rank"] = min(ranks)
+            continue
+        if tid:
+            id_index[tid] = len(unique_collected)
+        unique_collected.append(track)
+    collected = unique_collected
     # 1) Переносим ISRC с метаданных на играбельные дубли.
     anchors: dict[str, str] = {}
     for track in collected:
@@ -3765,6 +4390,16 @@ def _merge_organism(collected: list[dict], query: str, limit: int) -> list[dict]
                     merged[field] = src[field]
             if not merged.get("popularity") and src.get("popularity"):
                 merged["popularity"] = src["popularity"]
+        catalog_srcs = [src for src in group if src.get("_artist_catalog")]
+        if catalog_srcs:
+            merged["_artist_catalog"] = True
+            merged["_artist_id"] = catalog_srcs[0].get("_artist_id")
+            ranks = [
+                int(src.get("_artist_catalog_rank"))
+                for src in catalog_srcs if src.get("_artist_catalog_rank") is not None
+            ]
+            if ranks:
+                merged["_artist_catalog_rank"] = min(ranks)
         merged_out.append(merged)
 
     merged_out.sort(key=lambda t: -_score_track(t, query))
@@ -3783,13 +4418,13 @@ def _merge_organism(collected: list[dict], query: str, limit: int) -> list[dict]
     return out
 
 
-async def _search_all_shared(query: str, limit: int) -> list[dict]:
-    """Объединяет одновременные одинаковые поиски в одну задачу."""
+async def _search_inflight(query: str, limit: int) -> dict:
+    """Единый in-flight поиск: возвращает {tracks, meta} для web и бота."""
     normalized = " ".join(str(query).casefold().split())
     key = (normalized, int(limit))
     task = _SEARCH_INFLIGHT.get(key)
     if task is None:
-        task = asyncio.create_task(search_all(query, limit))
+        task = asyncio.create_task(search_all_detailed(query, limit))
         _SEARCH_INFLIGHT[key] = task
 
         def cleanup(done):
@@ -3805,47 +4440,100 @@ async def _search_all_shared(query: str, limit: int) -> list[dict]:
     return await asyncio.shield(task)
 
 
-async def search_all(query: str, limit: int = RESULTS_LIMIT) -> list[dict]:
-    """«Организм» поиска: параллельно опрашивает источники, сливает и ранжирует."""
+async def _search_all_shared(query: str, limit: int) -> list[dict]:
+    """Объединяет одновременные одинаковые поиски в одну задачу (список треков)."""
+    result = await _search_inflight(query, limit)
+    return result.get("tracks") or []
+
+
+async def _search_all_shared_detailed(query: str, limit: int) -> dict:
+    """То же in-flight объединение, но с metadata артиста/каталога."""
+    return await _search_inflight(query, limit)
+
+
+def _provider_search_detailed(provider, query: str, limit: int) -> dict:
+    detailed = getattr(provider, "search_detailed", None)
+    if callable(detailed):
+        result = detailed(query, limit)
+        if isinstance(result, dict):
+            return {
+                "tracks": result.get("tracks") or [],
+                "meta": result.get("meta") if isinstance(result.get("meta"), dict) else None,
+            }
+    tracks = provider.search(query, limit)
+    return {"tracks": tracks or [], "meta": None}
+
+
+async def search_all_detailed(query: str, limit: int = RESULTS_LIMIT) -> dict:
+    """Параллельный поиск, слияние, ранжирование и метаданные каталога артиста."""
     providers = list(PROVIDERS.values())
     if not providers:
-        return []
+        return {"tracks": [], "meta": {"kind": "tracks", "artist": None, "complete": False}}
     per = max(12, min(limit, 50))
-    hard = max(2.0, ORGANISM_HARD_DEADLINE)
+    hard = max(
+        2.0, ORGANISM_HARD_DEADLINE, YANDEX_CATALOG_BUDGET + 1.2,
+    )
+    if int(limit) > 50:
+        hard = max(hard, WEB_SEARCH_HARD_DEADLINE)
     soft = max(0.5, min(ORGANISM_SOFT_DEADLINE, hard))
 
     tasks: dict[asyncio.Task, object] = {}
     for provider in providers:
+        if getattr(provider, "search_enabled", True) is False:
+            continue
+        detailed_provider = callable(getattr(provider, "search_detailed", None))
+        provider_limit = max(limit, per) if detailed_provider else per
         task = asyncio.create_task(asyncio.wait_for(
-            asyncio.to_thread(provider.search, query, per), timeout=hard,
+            asyncio.to_thread(_provider_search_detailed, provider, query, provider_limit),
+            timeout=hard,
         ))
         tasks[task] = provider
 
     collected: list[dict] = []
+    provider_meta: dict[str, dict] = {}
+    failed: list[str] = []
+    timed_out: list[str] = []
 
     def _take(done) -> None:
         for task in done:
             provider = tasks[task]
+            pname = getattr(provider, "name", "?")
             try:
                 result = task.result()
             except Exception as e:
-                log.warning("%s: поиск не удался: %s", getattr(provider, "name", "?"), e)
+                failed.append(pname)
+                if _is_timeout_error(e):
+                    timed_out.append(pname)
+                log.warning("%s: поиск не удался: %s", pname, e)
                 continue
-            for idx, raw_track in enumerate(result or []):
+            if isinstance(result, dict):
+                raw_tracks = result.get("tracks") or []
+                meta = result.get("meta")
+                if isinstance(meta, dict):
+                    provider_meta[pname] = meta
+            else:
+                raw_tracks = result or []
+            for idx, raw_track in enumerate(raw_tracks):
                 candidate = _prepare_candidate(raw_track, query, idx)
                 if candidate is not None:
                     collected.append(candidate)
 
-    # Все источники стартуют параллельно; быстрый HTML-поиск YouTube успевает в soft-окно.
     done, pending = await asyncio.wait(tasks.keys(), timeout=soft)
     _take(done)
 
+    def _pending_has_detailed(pend) -> bool:
+        for task in pend:
+            provider = tasks[task]
+            if callable(getattr(provider, "search_detailed", None)):
+                if getattr(provider, "name", "") == "yandex":
+                    return True
+        return False
+
     playable = sum(1 for t in collected if t.get("playable", True))
-    # Mini App needs a wider candidate pool; bot/inline retain short waits via smaller limits.
     need = max(6, min(limit, 40))
-    if playable < need and pending:
+    if pending and (playable < need or _pending_has_detailed(pending)):
         deadline = time.monotonic() + max(0.1, hard - soft)
-        while pending and playable < need:
+        while pending and (playable < need or _pending_has_detailed(pending)):
             left = deadline - time.monotonic()
             if left <= 0:
                 break
@@ -3857,10 +4545,55 @@ async def search_all(query: str, limit: int = RESULTS_LIMIT) -> list[dict]:
                 _take(done2)
                 playable = sum(1 for t in collected if t.get("playable", True))
     for task in pending:
+        provider = tasks[task]
+        if _pending_has_detailed([task]):
+            provider_meta.setdefault(getattr(provider, "name", "?"), {})
+        if not task.done():
+            failed.append(getattr(provider, "name", "?"))
+            timed_out.append(getattr(provider, "name", "?"))
         task.cancel()
+
+    yandex_meta = provider_meta.get("yandex") or {}
+    artist_meta = yandex_meta.get("artist") if isinstance(yandex_meta, dict) else None
+    meta: dict = {
+        "kind": (yandex_meta.get("kind") or "tracks") if yandex_meta else "tracks",
+        "artist": artist_meta,
+        "complete": False,
+        "timed_out": sorted(set(timed_out)),
+        "failed": sorted(set(failed)),
+    }
+
+    # Точный артист: оставляем его каталог и совпадающие треки других
+    # провайдеров (для быстрого воспроизведения), отсекая общий шум.
+    if meta["kind"] == "artist" and isinstance(artist_meta, dict):
+        catalog_tracks = [t for t in collected if t.get("_artist_catalog")]
+        if catalog_tracks:
+            names = [artist_meta.get("name") or "", artist_meta.get("matched_name") or ""]
+            names.extend(artist_meta.get("aliases") or [])
+            names = [n for n in dict.fromkeys(str(x) for x in names if str(x or "").strip())]
+            filtered = [
+                t for t in collected
+                if t.get("_artist_catalog") or _artist_matches_track(t.get("artist"), names)
+            ]
+            if len(filtered) >= len(catalog_tracks):
+                collected = filtered
+        meta["complete"] = bool(artist_meta.get("catalog_complete"))
+        meta["limited_reason"] = artist_meta.get("limited_reason")
+    else:
+        meta["complete"] = not timed_out and not failed
+        meta["limited_reason"] = "provider_timeout" if timed_out else None
+
     if not collected:
-        return []
-    return _merge_organism(collected, query, limit)
+        return {"tracks": [], "meta": meta}
+    merged = _merge_organism(collected, query, limit)
+    meta["shown"] = len(merged)
+    return {"tracks": merged, "meta": meta}
+
+
+async def search_all(query: str, limit: int = RESULTS_LIMIT) -> list[dict]:
+    """Совместимый wrapper: возвращает только список треков."""
+    result = await search_all_detailed(query, limit)
+    return result.get("tracks") or []
 
 
 def _tracks_by_ids_sync(keys: list[str], rows: list[dict] | None = None) -> list[dict]:
@@ -3923,10 +4656,13 @@ def _http_download(url: str, dst: Path, headers: dict | None = None,
     req_headers = {"User-Agent": "ymusic_bot/2.0"}
     if headers:
         req_headers.update(headers)
+    timeout = max(1.0, HTTP_DOWNLOAD_TIMEOUT)
+    deadline = time.monotonic() + timeout
+    connect_timeout = min(8.0, timeout)
     with requests.get(
         url,
         stream=True,
-        timeout=60,
+        timeout=(connect_timeout, timeout),
         allow_redirects=True,
         headers=req_headers,
         proxies=proxies,
@@ -3936,6 +4672,8 @@ def _http_download(url: str, dst: Path, headers: dict | None = None,
         first = b""
         with dst.open("wb") as fh:
             for chunk in resp.iter_content(chunk_size=256 * 1024):
+                if time.monotonic() > deadline:
+                    raise TimeoutError(f"HTTP download timed out after {timeout:.0f}s")
                 if not chunk:
                     continue
                 if not first:
@@ -3956,7 +4694,16 @@ def _ffmpeg_to_mp3(src: str | Path, dst: Path, user_agent: str | None = None) ->
     if user_agent:
         cmd += ["-user_agent", user_agent]
     cmd += ["-i", str(src), "-vn", "-c:a", "libmp3lame", "-b:a", "192k", str(dst)]
-    subprocess.run(cmd, check=True, timeout=180, stdout=subprocess.DEVNULL, stderr=subprocess.PIPE)
+    try:
+        subprocess.run(
+            cmd, check=True, timeout=FFMPEG_TIMEOUT,
+            stdout=subprocess.DEVNULL, stderr=subprocess.PIPE,
+        )
+    except subprocess.TimeoutExpired as exc:
+        raise TimeoutError(f"ffmpeg timed out after {FFMPEG_TIMEOUT:.0f}s") from exc
+    except subprocess.CalledProcessError as exc:
+        err = (exc.stderr or b"").decode("utf-8", "replace").strip().replace("\n", " ")[-300:]
+        raise ProviderError(f"ffmpeg failed: {err or f'code {exc.returncode}'}") from exc
 
 
 def _ensure_mp3(path: Path) -> None:
@@ -3977,12 +4724,44 @@ def _ensure_mp3(path: Path) -> None:
 
 _FAST_ALT_CACHE: dict[str, tuple[dict | None, float]] = {}
 _FAST_ALT_TTL = 30 * 60
+_FAST_ALT_FAIL_TTL = 60
+
+
+def _valid_alt_track(original: dict, alt: dict | None) -> bool:
+    """Проверяет, что fallback — та же песня и длительность в допуске."""
+    if not isinstance(alt, dict) or not alt.get("id"):
+        return False
+    if str(original.get("provider") or "") == "dydki":
+        return False
+    want_title = _norm_text(original.get("title"))
+    got_title = _norm_text(alt.get("title"))
+    if not want_title or not got_title:
+        return False
+    if want_title != got_title:
+        ratio = difflib.SequenceMatcher(None, want_title, got_title).ratio()
+        if ratio < 0.84 and want_title not in got_title and got_title not in want_title:
+            return False
+    want_artist = _norm_text(artists_of(original))
+    got_artist = _norm_text(artists_of(alt))
+    if want_artist and got_artist and want_artist not in {"unknown", "unknown artist", "—"} and got_artist not in {"unknown", "unknown artist", "—"}:
+        if not (_artist_matches_track(got_artist, [want_artist]) or _artist_matches_track(want_artist, [got_artist])):
+            overlap = set(want_artist.split()) & set(got_artist.split())
+            if not overlap:
+                return False
+    want_dur = int(original.get("duration_ms") or 0)
+    got_dur = int(alt.get("duration_ms") or 0)
+    if want_dur:
+        if not got_dur or abs(want_dur - got_dur) > FAST_ALT_DURATION_TOLERANCE_MS:
+            return False
+    elif got_dur and got_dur < 45000:
+        return False
+    return True
 
 
 def _fast_alt_sync(track: dict) -> dict | None:
-    """Быстрый MP3-дубль из Dydki для треков, которые иначе долго качаются/конвертируются."""
+    """Быстрый MP3-дубль из Dydki только после проверки названия/артиста/длительности."""
     provider = str(track.get("provider") or "")
-    if provider == "dydki" or provider not in {"youtube", "kuwo", "jiosaavn"}:
+    if not provider or provider == "dydki":
         return None
     if os.getenv("FAST_DOWNLOAD_ALT", "1") in ("0", "false", "no", ""):
         return None
@@ -3993,28 +4772,39 @@ def _fast_alt_sync(track: dict) -> dict | None:
     artist = artists_of(track)
     if not title:
         return None
-    key = f"{_norm_text(artist)}|{_norm_text(title)}"
+    key = f"{_norm_text(artist)}|{_norm_text(title)}|{int(track.get('duration_ms') or 0)}"
     cached = _FAST_ALT_CACHE.get(key)
-    if cached and time.time() - cached[1] < _FAST_ALT_TTL:
-        return cached[0]
+    if cached:
+        value, ts = cached
+        if value is not None and time.time() - ts < _FAST_ALT_TTL:
+            return value
+        if value is None and time.time() - ts < _FAST_ALT_FAIL_TTL:
+            return None
     row = {
         "title": title,
         "artist": artist,
         "duration_ms": int(track.get("duration_ms") or 0),
     }
+    started = time.monotonic()
     try:
         alt = client.get_track_for_row("", row)
     except Exception as e:
-        log.info("fast alt search failed: %s", e)
+        log.info("fast alt lookup failed in %.2fs: %s", time.monotonic() - started, e)
         alt = None
-    if alt:
-        want = int(track.get("duration_ms") or 0)
-        got = int(alt.get("duration_ms") or 0)
-        if want and got and abs(want - got) > 20000:
-            alt = None
+    if alt and not _valid_alt_track(track, alt):
+        log.info(
+            "fast alt rejected: %s (duration %sms vs %sms)",
+            title[:60], alt.get("duration_ms"), track.get("duration_ms"),
+        )
+        alt = None
     _FAST_ALT_CACHE[key] = (alt, time.time())
     if alt:
-        log.info("fast alt: %s -> dydki %s", title[:60], alt.get("id"))
+        log.info(
+            "fast alt: %s -> dydki %s (%.2fs)",
+            title[:60], alt.get("id"), time.monotonic() - started,
+        )
+    else:
+        log.info("fast alt: no valid match for %s (%.2fs)", title[:60], time.monotonic() - started)
     return alt
 
 
@@ -4043,10 +4833,16 @@ def _ytdlp_download_client(url: str, dst: Path, client: str) -> None:
             "-x", "--audio-format", "mp3", "--audio-quality", "192K",
             "-o", outtmpl, url,
         ]
-        subprocess.run(
-            cmd, check=True, timeout=300,
-            stdout=subprocess.DEVNULL, stderr=subprocess.PIPE,
-        )
+        try:
+            subprocess.run(
+                cmd, check=True, timeout=YTDLP_TIMEOUT,
+                stdout=subprocess.DEVNULL, stderr=subprocess.PIPE,
+            )
+        except subprocess.TimeoutExpired as exc:
+            raise TimeoutError(f"yt-dlp timed out after {YTDLP_TIMEOUT:.0f}s") from exc
+        except subprocess.CalledProcessError as exc:
+            err = (exc.stderr or b"").decode("utf-8", "replace").strip().replace("\n", " ")[-300:]
+            raise ProviderError(f"yt-dlp failed: {err or f'code {exc.returncode}'}") from exc
         produced = sorted(tmpdir.glob("audio.*"))
         if not produced:
             raise ProviderError("yt-dlp: файл не создан")
@@ -4078,44 +4874,75 @@ def _ytdlp_download(url: str, dst: Path) -> None:
         except Exception as e:
             last_err = e
             log.info("yt-dlp client=%s не сработал: %s", client, e)
+            if _is_timeout_error(e):
+                raise TimeoutError(f"yt-dlp: таймаут ({e})") from e
     raise ProviderError(f"yt-dlp: не удалось скачать ({last_err})")
 
 
 def _download_sync(track: dict, dst: Path, refresh: bool = False) -> None:
-    url = None if refresh else (track.get("download_url") or track.get("stream_url"))
-    if not url:
-        provider = PROVIDERS.get(track.get("provider") or "audius")
-        if provider is not None:
-            url = provider.resolve_stream(track)
-    if not url:
-        raise MusicError("нет ссылки на поток")
-    if track.get("provider") == "youtube":
-        _ytdlp_download(url, dst)
-        return
-    is_vk = track.get("provider") == "vk"
-    ext = str(track.get("ext") or "").lower()
-    if ext in ("m3u8", "hls") or ".m3u8" in url.split("?", 1)[0].lower():
-        _ffmpeg_to_mp3(url, dst, VK_USER_AGENT if is_vk else None)
-        return
-    headers = {"User-Agent": VK_USER_AGENT} if is_vk else None
-    proxies = None
-    if track.get("provider") == "yandex":
-        client = PROVIDERS.get("yandex")
-        proxy = getattr(client, "download_proxy", lambda: None)()
-        if proxy:
-            proxies = {"http": proxy, "https": proxy}
-    if track.get("provider") == "ccmixter":
-        headers = {
-            "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 Chrome/124 Safari/537.36",
-            "Referer": "https://ccmixter.org/",
-        }
-    elif track.get("provider") == "commons":
-        headers = {
-            "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 Chrome/124 Safari/537.36",
-            "Referer": "https://commons.wikimedia.org/",
-        }
-    _http_download(url, dst, headers, proxies)
-    _ensure_mp3(dst)
+    """Один проход скачивания с логом длительности resolve/transfer и причин сбоя."""
+    total_started = time.monotonic()
+    resolve_s = 0.0
+    transfer_s = 0.0
+    mode = "unknown"
+    label = str(track.get("key") or track.get("id") or "?")
+    provider_name = str(track.get("provider") or "?")
+    try:
+        url = None if refresh else (track.get("download_url") or track.get("stream_url"))
+        if not url:
+            r_started = time.monotonic()
+            provider = PROVIDERS.get(track.get("provider") or "audius")
+            if provider is not None:
+                url = provider.resolve_stream(track)
+            resolve_s = time.monotonic() - r_started
+        if not url:
+            raise MusicError("нет ссылки на поток")
+        t_started = time.monotonic()
+        if track.get("provider") == "youtube":
+            mode = "ytdlp"
+            _ytdlp_download(url, dst)
+        else:
+            is_vk = track.get("provider") == "vk"
+            ext = str(track.get("ext") or "").lower()
+            if ext in ("m3u8", "hls") or ".m3u8" in url.split("?", 1)[0].lower():
+                mode = "ffmpeg_hls"
+                _ffmpeg_to_mp3(url, dst, VK_USER_AGENT if is_vk else None)
+            else:
+                mode = "http"
+                headers = {"User-Agent": VK_USER_AGENT} if is_vk else None
+                proxies = None
+                if track.get("provider") == "yandex":
+                    client = PROVIDERS.get("yandex")
+                    proxy = getattr(client, "download_proxy", lambda: None)()
+                    if proxy:
+                        proxies = {"http": proxy, "https": proxy}
+                if track.get("provider") == "ccmixter":
+                    headers = {
+                        "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 Chrome/124 Safari/537.36",
+                        "Referer": "https://ccmixter.org/",
+                    }
+                elif track.get("provider") == "commons":
+                    headers = {
+                        "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 Chrome/124 Safari/537.36",
+                        "Referer": "https://commons.wikimedia.org/",
+                    }
+                _http_download(url, dst, headers, proxies)
+                _ensure_mp3(dst)
+        transfer_s = time.monotonic() - t_started
+        log.info(
+            "download stage=ok track=%s provider=%s refresh=%s mode=%s resolve=%.2fs transfer=%.2fs total=%.2fs bytes=%s",
+            label, provider_name, int(refresh), mode, resolve_s, transfer_s,
+            time.monotonic() - total_started, dst.stat().st_size if dst.exists() else 0,
+        )
+    except Exception as exc:
+        if not transfer_s:
+            transfer_s = max(0.0, time.monotonic() - total_started - resolve_s)
+        log.info(
+            "download stage=fail track=%s provider=%s refresh=%s mode=%s resolve=%.2fs transfer=%.2fs total=%.2fs reason=%s",
+            label, provider_name, int(refresh), mode, resolve_s, transfer_s,
+            time.monotonic() - total_started, str(exc)[:180],
+        )
+        raise
 
 
 def _to_jpeg(data: bytes) -> bytes | None:
@@ -4155,40 +4982,69 @@ def _cover_sync(track: dict, size: str = "480x480", timeout: float = 20) -> byte
 
 
 async def download_track(track: dict, dst: Path) -> None:
-    """Сначала пробуем исходный URL, затем обновлённую ссылку того же провайдера."""
+    """Сначала исходный URL, затем (если не таймаут) refresh, затем проверенный Dydki."""
     dst.parent.mkdir(parents=True, exist_ok=True)
+    started = time.monotonic()
+    label = str(track.get("key") or track.get("id") or "?")
+    provider_name = str(track.get("provider") or "?")
     last_error: Exception | None = None
+    skipped_refresh = False
     for refresh in (False, True):
+        if refresh and skipped_refresh:
+            break
+        attempt_started = time.monotonic()
         try:
             await asyncio.to_thread(_download_sync, track, dst, refresh)
             if dst.exists() and dst.stat().st_size > 1024:
+                log.info(
+                    "download done track=%s provider=%s source=selected refresh=%s elapsed=%.2fs",
+                    label, provider_name, int(refresh), time.monotonic() - started,
+                )
                 return
             raise RuntimeError("пустой файл после скачивания")
         except Exception as e:
             last_error = e
-            log.info("provider download failed (refresh=%s) for %s: %s",
-                     refresh, track.get("key") or track.get("id"), e)
+            log.info(
+                "provider download failed (refresh=%s) for %s in %.2fs: %s",
+                refresh, label, time.monotonic() - attempt_started, e,
+            )
             dst.unlink(missing_ok=True)
+            if refresh is False and _is_timeout_error(e):
+                skipped_refresh = True
+                log.info("download retry skipped after timeout track=%s", label)
 
-    # Только после двух неудач исходного провайдера ищем совместимый дубль.
-    # Это исключает прежнюю ситуацию, когда Dydki подменял версию ещё до
-    # попытки скачать выбранный пользователем оригинальный результат.
+    # Только после неудачи выбранного провайдера ищем совместимый дубль;
+    # _valid_alt_track проверяет название, исполнителя и длительность.
+    alt_lookup_started = time.monotonic()
     try:
         alt = await asyncio.to_thread(_fast_alt_sync, track)
     except Exception as e:
-        log.info("fast alt lookup failed: %s", e)
+        log.info("fast alt lookup failed in %.2fs: %s", time.monotonic() - alt_lookup_started, e)
+        alt = None
+    if alt is not None and not _valid_alt_track(track, alt):
+        log.info("fast alt rejected by validation for %s", label)
         alt = None
     if alt is not None:
+        alt_started = time.monotonic()
         try:
             await asyncio.to_thread(_download_sync, alt, dst)
             if dst.exists() and dst.stat().st_size > 1024:
-                log.info("download fallback used Dydki for %s", track.get("key") or track.get("id"))
+                log.info(
+                    "download done track=%s provider=%s source=dydki_fallback lookup=%.2fs transfer=%.2fs total=%.2fs",
+                    label, provider_name, time.monotonic() - alt_lookup_started,
+                    time.monotonic() - alt_started, time.monotonic() - started,
+                )
                 return
             raise RuntimeError("пустой альтернативный файл")
         except Exception as e:
-            log.info("fast alt download failed: %s", e)
+            last_error = e
+            log.info("fast alt download failed for %s: %s", label, e)
             dst.unlink(missing_ok=True)
 
+    log.info(
+        "download failed track=%s provider=%s elapsed=%.2fs reason=%s",
+        label, provider_name, time.monotonic() - started, str(last_error)[:180],
+    )
     if last_error:
         raise RuntimeError("не удалось скачать трек") from last_error
     raise RuntimeError("не удалось скачать трек")
@@ -4698,7 +5554,7 @@ async def web_auth_start(request: web.Request) -> web.Response:
     if _rate_limited(request, "authstart", 12):
         return _json_error("Слишком много попыток входа.", 429)
     _cleanup_login_codes()
-    username = (BOT_USERNAME or "").lstrip("@")
+    username = (BOT_USERNAME or "mp3ier_bot").lstrip("@")
     if not username:
         return _json_error("Telegram-бот ещё запускается.", 503)
     code = secrets.token_urlsafe(18)
@@ -4762,24 +5618,42 @@ async def web_search(request: web.Request) -> web.Response:
     if cached is not None:
         return web.json_response(cached)
 
+    started = time.monotonic()
     try:
-        tracks = await _search_all_shared(query, WEB_RESULTS_LIMIT)
+        result = await _search_all_shared_detailed(query, WEB_RESULTS_LIMIT)
     except AudiusAuthError:
         return _json_error("Ключ Audius API недействителен.", 502)
     except Exception:
         log.exception("web search failed")
         return _json_error("Не удалось выполнить поиск. Попробуйте ещё раз.", 502)
 
+    tracks = result.get("tracks") or []
+    meta = result.get("meta") if isinstance(result.get("meta"), dict) else {
+        "kind": "tracks", "artist": None, "complete": False,
+    }
     if tracks:
         rows = ensure_tracks(tracks)
-        payload = {
-            "query": query,
-            "results": [_web_track(t, r) for t, r in zip(tracks, rows)],
-            "misspell": None,
-            "total": len(tracks),
-        }
+        results = [_web_track(t, r) for t, r in zip(tracks, rows)]
     else:
-        payload = {"query": query, "results": [], "misspell": None, "total": 0}
+        results = []
+    meta.setdefault("shown", len(results))
+    payload = {
+        "query": query,
+        "results": results,
+        "misspell": None,
+        "total": len(results),
+        "meta": meta,
+    }
+    elapsed = time.monotonic() - started
+    artist_meta = meta.get("artist") if isinstance(meta.get("artist"), dict) else None
+    log.info(
+        "Mini App search q=%r elapsed=%.2fs results=%d kind=%s complete=%s catalog=%s/%s reason=%s failed=%s timed_out=%s",
+        query[:80], elapsed, len(results), meta.get("kind"),
+        meta.get("complete"), (artist_meta or {}).get("catalog_returned"),
+        (artist_meta or {}).get("catalog_total"),
+        meta.get("limited_reason") or (artist_meta or {}).get("limited_reason"),
+        meta.get("failed"), meta.get("timed_out"),
+    )
 
     _cache_put(WEB_SEARCH_CACHE, cache_key, payload, SEARCH_CACHE_TTL)
     return web.json_response(payload)
@@ -5052,7 +5926,7 @@ def _save_mp3ier_user(user_id, name, username, avatar, seconds, likes, playlists
 
 
 async def web_config(request: web.Request) -> web.Response:
-    username = (BOT_USERNAME or "").lstrip("@")
+    username = (BOT_USERNAME or "mp3ier_bot").lstrip("@")
     session = _session_user(request)
     wave_available = False
     if session is not None:
@@ -5392,13 +6266,30 @@ async def web_prepare(request: web.Request) -> web.Response:
     token = secrets.token_urlsafe(24)
     path = DOWNLOAD_DIR / f"{token}.mp3"
     prepared = False
+    prepare_started = time.monotonic()
     try:
         track = await fetch_track_obj(row)
         if track is None:
             return _json_error("Трек недоступен.", 404)
-        await download_track(track, path)
+        cache_path = STREAM_CACHE_DIR / f"{row_id}.mp3"
+        cache_src: Path | None = None
+        try:
+            if cache_path.is_file() and cache_path.stat().st_size > 1024:
+                cache_src = cache_path
+        except OSError:
+            cache_src = None
+        if cache_src is not None:
+            copy_started = time.monotonic()
+            await asyncio.to_thread(shutil.copyfile, cache_src, path)
+            log.info(
+                "Mini App: prepare reused stream cache id=%s bytes=%s copy=%.3fs",
+                row_id, path.stat().st_size, time.monotonic() - copy_started,
+            )
+        else:
+            await download_track(track, path)
         if not path.exists() or path.stat().st_size <= 1024:
             raise RuntimeError("пустой файл")
+        tag_started = time.monotonic()
         await asyncio.to_thread(tag_mp3, path, row, track)
         filename = _download_filename(row, track)
         try:
@@ -5411,7 +6302,11 @@ async def web_prepare(request: web.Request) -> web.Response:
             "artist": row.get("artist") or artists_of(track),
             "ts": time.time(),
         }
-        log.info("Mini App: подготовлен %s (%s байт)", filename, path.stat().st_size)
+        log.info(
+            "Mini App: подготовлен %s (%s байт, cache=%s, total=%.2fs, tag=%.2fs)",
+            filename, path.stat().st_size, bool(cache_src),
+            time.monotonic() - prepare_started, time.monotonic() - tag_started,
+        )
         prepared = True
         return web.json_response({
             "token": token,
