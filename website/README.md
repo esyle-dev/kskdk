@@ -30,3 +30,18 @@ The Telegram login flow relies on the existing backend session cookie and bot lo
 - Test Telegram auth, search, playback, download, trending, lyrics, Wave, favorites, playlist cover upload, and listening history through the reverse proxy.
 - Add the configured Yandex Metrica counter ID and SEO sitemap/robots metadata.
 - Verify that the reference site's detailed page structure and animations are represented; the original `app.humy.xyz` was not accessible to automated inspection during this initial scaffold.
+
+## Development checks
+
+Run the static checks before publishing changes:
+
+```bash
+node --check website/site.js
+python website/checks.py
+```
+
+The `.github/workflows/website-checks.yml` workflow runs these checks for changes to the `website` branch and website pull requests. These checks cover JavaScript syntax, duplicate HTML IDs, referenced local assets, and JavaScript-to-HTML element bindings; they do not replace end-to-end browser testing.
+
+## Deployment status
+
+The standalone site is prepared in this branch only. It has not been deployed. The existing `https://airis-cm.ru/music` Mini App and its server configuration remain untouched.
