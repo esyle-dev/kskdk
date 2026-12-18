@@ -535,3 +535,7 @@ button{max-width:100%}
 
 /* Settings glyphs remain neutral controls; never use the selected-tab tint. */
 .settings-icon{color:var(--text-secondary)!important}
+
+
+/* Search result count */
+.search-meta{padding:12px 14px 9px;color:var(--text-secondary);font-size:12px;font-weight:600;letter-spacing:.02em;border-bottom:1px solid var(--separator)}
