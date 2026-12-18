@@ -42,7 +42,7 @@
       <div class="section-heading"><div><div class="eyebrow" data-i18n="searchKicker">МУЗЫКАЛЬНЫЙ ПОИСК</div><h2 data-i18n="searchTitle">Что послушаем?</h2></div><span class="section-note" data-i18n="searchNote">Треки · исполнители · альбомы</span></div>
       <form class="searchbar" id="searchForm"><span class="search-symbol">⌕</span><input id="query" type="search" autocomplete="off" placeholder="Название трека или исполнитель" data-i18n-placeholder="placeholder"><button class="btn btn-primary" type="submit" data-i18n="searchButton">Искать</button></form>
       <div class="chips"><button data-query="Популярное">Популярное</button><button data-query="Phonk">Phonk</button><button data-query="Chill">Chill</button><button data-query="Рок">Рок</button><button data-query="Электроника">Электроника</button></div>
-      <div class="trending-block"><div class="results-head"><h3>Сейчас слушают</h3><span>Популярные треки</span></div><div class="results" id="trendingResults"><div class="empty"><small>Загружаем подборку…</small></div></div></div>
+      <div class="trending-block"><div class="results-head"><h3>Сейчас слушают</h3><button class="btn btn-ghost wave-button" id="waveBtn" hidden>✦ Моя волна</button></div><div class="results" id="waveResults" hidden></div><div class="results" id="trendingResults"><div class="empty"><small>Загружаем подборку…</small></div></div></div>
       <div class="results-head"><h3 id="resultsTitle" data-i18n="startTitle">Попробуй поиск</h3><span id="resultCount"></span></div>
       <div class="results" id="results"><div class="empty"><span>♫</span><b data-i18n="startText">Введи название трека или имя исполнителя</b><small data-i18n="startSub">Результаты появятся здесь</small></div></div>
     </section>
@@ -67,6 +67,8 @@
 
   <div class="toast" id="toast" role="status"></div>
   <div class="modal" id="loginModal" aria-hidden="true"><div class="modal-backdrop" data-close></div><section class="modal-card" role="dialog" aria-modal="true" aria-labelledby="modalTitle"><button class="modal-close" data-close aria-label="Закрыть">×</button><img src="assets/mp3ier-mark.svg" alt="" class="modal-logo"><h2 id="modalTitle" data-i18n="modalTitle">Войти в MP3ier</h2><p data-i18n="modalText">Авторизуйся через Telegram — это займёт всего несколько секунд.</p><button class="btn btn-primary full" id="telegramLogin"><span>➤</span><span data-i18n="telegram">Продолжить с Telegram</span></button><button class="btn btn-ghost full" id="logoutBtn" hidden>Выйти из аккаунта</button><small id="loginNote" data-i18n="loginNote">Откроется Telegram для подтверждения входа.</small></section></div>
+
+  <div class="lyrics-modal" id="lyricsModal" aria-hidden="true"><div class="lyrics-backdrop" data-lyrics-close></div><section class="lyrics-card" role="dialog" aria-modal="true" aria-labelledby="lyricsTitle"><button class="modal-close" data-lyrics-close aria-label="Закрыть">×</button><div class="eyebrow">MP3IER LYRICS</div><h2 id="lyricsTitle">Текст песни</h2><p id="lyricsArtist"></p><pre id="lyricsText">Загружаем текст…</pre><small id="lyricsSource"></small></section></div>
 
   <div class="player" id="player" hidden><div class="player-track"><div class="player-cover" id="playerCover">♫</div><div><b id="playerTitle">—</b><small id="playerArtist">—</small></div></div><audio id="audio" controls preload="none"></audio><button id="playerClose" aria-label="Закрыть плеер">×</button></div>
   <script src="site.js" defer></script>
