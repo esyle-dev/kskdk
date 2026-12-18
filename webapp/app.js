@@ -79,7 +79,7 @@ const state = {
 };
 
 const audio = new Audio();
-audio.preload = 'metadata';
+audio.preload = 'auto';
 let repeatOneEnabled = LS.get('repeat-one', '0') === '1';
 audio.loop = repeatOneEnabled;
 
@@ -1927,7 +1927,7 @@ function onSearchInput(event) {
   if ($('searchClear')) $('searchClear').hidden = !value;
   clearTimeout(state.searchTimer);
   if (!value) { resetSearch(); return; }
-  state.searchTimer = setTimeout(() => performSearch(value), 380);
+  state.searchTimer = setTimeout(() => performSearch(value), 240);
 }
 
 function onSeek(event) {
