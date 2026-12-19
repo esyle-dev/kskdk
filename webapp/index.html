@@ -10,7 +10,8 @@
 <link rel="icon" href="assets/mp3ier-mark.svg?v=22" type="image/svg+xml">
 <link rel="manifest" href="manifest.webmanifest?v=22">
 <link rel="preload" href="assets/mp3ier-mark.svg?v=22" as="image" type="image/svg+xml">
-<link rel="stylesheet" href="style.css?v=22-20261218-redesign">
+<link rel="preload" href="assets/bot-logo.png" as="image" type="image/png">
+<link rel="stylesheet" href="style.css?v=25-20261219-custom">
 <script src="assets/telegram-web-app.js"></script>
 </head>
 <body>
@@ -92,8 +93,23 @@
       </div>
 
       <div class="award-hero">
-        <div class="crystal-wrap">
-          <div class="crystal-fallback"><canvas id="heroCrystalMesh" width="264" height="264" role="img" aria-label="Интерактивный трёхмерный кристалл"></canvas></div>
+        <div class="bot3d-wrap" id="heroBot3d" role="img" aria-label="Логотип бота MP3ier в 3D">
+          <span class="bot3d-shadow" aria-hidden="true"></span>
+          <div class="bot3d-stage">
+            <div class="bot3d-coin" id="heroBotCoin">
+              <span class="bot3d-layer" style="--z:-6px"></span>
+              <span class="bot3d-layer" style="--z:-4.5px"></span>
+              <span class="bot3d-layer" style="--z:-3px"></span>
+              <span class="bot3d-layer" style="--z:-1.5px"></span>
+              <span class="bot3d-layer" style="--z:0px"></span>
+              <span class="bot3d-layer" style="--z:1.5px"></span>
+              <span class="bot3d-layer" style="--z:3px"></span>
+              <span class="bot3d-layer" style="--z:4.5px"></span>
+              <span class="bot3d-layer" style="--z:6px"></span>
+              <span class="bot3d-face bot3d-front"><img src="assets/bot-logo.png" alt="" draggable="false"></span>
+              <span class="bot3d-face bot3d-back"><img src="assets/bot-logo.png" alt="" draggable="false"></span>
+            </div>
+          </div>
         </div>
         <h1 class="shine" id="heroTitle">MP3ier</h1>
         <div class="sub" id="heroSub">Музыка из открытых источников</div>
@@ -249,7 +265,7 @@
         <div class="list-card">
           <button class="row" id="aboutBtn" type="button">
             <span class="row-ic blue"><svg class="ic"><use href="#i-info"/></svg></span>
-            <span class="row-main"><span class="row-name">О MP3ier</span><span class="row-meta">Версия 8 · открытые источники</span></span>
+            <span class="row-main"><span class="row-name">О MP3ier</span><span class="row-meta">Версия 9 · открытые источники</span></span>
             <svg class="ic chev"><use href="#i-chev-r"/></svg>
           </button>
         </div>
@@ -328,7 +344,7 @@
       <span class="settings-head-sp"></span>
     </div>
     <div class="settings-tabs" id="settingsTabs" role="tablist">
-      <button class="on" data-stab="0" role="tab" aria-selected="true">Основное</button>
+      <button class="on" data-stab="0" role="tab" aria-selected="true">Вид</button>
       <button data-stab="1" role="tab" aria-selected="false">Плеер</button>
       <button data-stab="2" role="tab" aria-selected="false">Данные</button>
       <button data-stab="3" role="tab" aria-selected="false">О приложении</button>
@@ -336,33 +352,91 @@
     <div class="settings-viewport">
       <div class="settings-track" id="settingsTrack">
         <section class="settings-pane">
-          <div class="settings-profile">
-            <div class="settings-avatar" id="setAvatar"><span>?</span></div>
-            <div><b id="setName">Гость</b><span id="setSub">Telegram-аккаунт</span></div>
+          <div class="group-title">Тема</div>
+          <div class="theme-picker" role="group" aria-label="Тема оформления">
+            <button class="theme-opt" data-theme-choice="light" type="button" aria-pressed="true">
+              <span class="theme-opt-ic"><svg class="ic" aria-hidden="true"><use href="#i-sun"/></svg></span>
+              <span>Светлая</span>
+            </button>
+            <button class="theme-opt" data-theme-choice="dark" type="button" aria-pressed="false">
+              <span class="theme-opt-ic"><svg class="ic" aria-hidden="true"><use href="#i-moon"/></svg></span>
+              <span>Тёмная</span>
+            </button>
           </div>
-          <div class="group-title">Оформление</div>
+
+          <div class="group-title">Цвет и форма</div>
           <div class="group">
-            <div class="row"><span class="row-ic indigo"><svg class="ic"><use href="#i-sun"/></svg></span><span class="row-main"><span class="row-name">Светлая тема</span><span class="row-meta">День или ночь</span></span><button class="switch" data-setting="theme" type="button" aria-label="Светлая тема"></button></div>
-            <div class="row"><span class="row-ic orange"><svg class="ic"><use href="#i-sparkle"/></svg></span><span class="row-main"><span class="row-name">Анимации</span><span class="row-meta">Плавные переходы</span></span><button class="switch on" data-setting="anim" type="button" aria-label="Анимации"></button></div>
+            <div class="row">
+              <span class="row-ic blue"><svg class="ic" aria-hidden="true"><use href="#i-sparkle"/></svg></span>
+              <span class="row-main"><span class="row-name">Акцент</span><span class="row-meta">Цвет кнопок и активных элементов</span></span>
+            </div>
+            <div class="choice-wrap">
+              <div class="swatches" role="group" aria-label="Акцентный цвет">
+                <button class="swatch" data-choice="accent" data-value="ink" style="--sw:#1d232c" type="button" aria-label="Графит" aria-pressed="true"></button>
+                <button class="swatch" data-choice="accent" data-value="blue" style="--sw:#2563eb" type="button" aria-label="Синий" aria-pressed="false"></button>
+                <button class="swatch" data-choice="accent" data-value="violet" style="--sw:#7c3aed" type="button" aria-label="Фиолетовый" aria-pressed="false"></button>
+                <button class="swatch" data-choice="accent" data-value="green" style="--sw:#0f8a5f" type="button" aria-label="Зелёный" aria-pressed="false"></button>
+                <button class="swatch" data-choice="accent" data-value="rose" style="--sw:#d93b63" type="button" aria-label="Розовый" aria-pressed="false"></button>
+                <button class="swatch" data-choice="accent" data-value="amber" style="--sw:#b96b0a" type="button" aria-label="Янтарный" aria-pressed="false"></button>
+              </div>
+            </div>
+            <div class="row">
+              <span class="row-ic indigo"><svg class="ic" aria-hidden="true"><use href="#i-music"/></svg></span>
+              <span class="row-main"><span class="row-name">Размер текста</span><span class="row-meta" id="fontMeta">Обычный</span></span>
+            </div>
+            <div class="choice-wrap">
+              <div class="pill-group" role="group" aria-label="Размер текста">
+                <button class="opt" data-choice="font" data-value="sm" type="button" aria-pressed="false">Компактный</button>
+                <button class="opt on" data-choice="font" data-value="md" type="button" aria-pressed="true">Обычный</button>
+                <button class="opt" data-choice="font" data-value="lg" type="button" aria-pressed="false">Крупный</button>
+              </div>
+            </div>
+            <div class="row">
+              <span class="row-ic purple"><svg class="ic" aria-hidden="true"><use href="#i-list"/></svg></span>
+              <span class="row-main"><span class="row-name">Скругления</span><span class="row-meta" id="radiusMeta">Стандарт</span></span>
+            </div>
+            <div class="choice-wrap">
+              <div class="pill-group" role="group" aria-label="Скругления">
+                <button class="opt" data-choice="radius" data-value="sm" type="button" aria-pressed="false">Меньше</button>
+                <button class="opt on" data-choice="radius" data-value="md" type="button" aria-pressed="true">Стандарт</button>
+                <button class="opt" data-choice="radius" data-value="lg" type="button" aria-pressed="false">Больше</button>
+              </div>
+            </div>
           </div>
-          <div class="group-title">Основное</div>
+
+          <div class="group-title">Главная</div>
           <div class="group">
-            <button class="row" data-go="profile" type="button"><span class="row-ic blue"><svg class="ic"><use href="#i-user"/></svg></span><span class="row-main"><span class="row-name">Профиль</span><span class="row-meta">Аккаунт и статистика</span></span><svg class="ic chev"><use href="#i-chev-r"/></svg></button>
-            <button class="row" data-action="bot" type="button"><span class="row-ic cyan"><svg class="ic"><use href="#i-telegram"/></svg></span><span class="row-main"><span class="row-name">Бот MP3ier</span><span class="row-meta" id="botLabel">Открыть в Telegram</span></span><svg class="ic chev"><use href="#i-chev-r"/></svg></button>
+            <div class="row">
+              <span class="row-ic cyan"><svg class="ic" aria-hidden="true"><use href="#i-refresh"/></svg></span>
+              <span class="row-main"><span class="row-name">Вращение логотипа</span><span class="row-meta" id="spinMeta">Обычно</span></span>
+            </div>
+            <div class="choice-wrap">
+              <div class="pill-group" role="group" aria-label="Скорость вращения логотипа">
+                <button class="opt" data-choice="heroSpin" data-value="slow" type="button" aria-pressed="false">Медленно</button>
+                <button class="opt on" data-choice="heroSpin" data-value="normal" type="button" aria-pressed="true">Обычно</button>
+                <button class="opt" data-choice="heroSpin" data-value="fast" type="button" aria-pressed="false">Быстро</button>
+              </div>
+            </div>
+            <div class="row">
+              <span class="row-ic orange"><svg class="ic" aria-hidden="true"><use href="#i-sparkle"/></svg></span>
+              <span class="row-main"><span class="row-name">Анимации</span><span class="row-meta">Плавные переходы</span></span>
+              <button class="switch on" data-setting="anim" type="button" aria-label="Анимации" aria-checked="true"></button>
+            </div>
           </div>
         </section>
 
         <section class="settings-pane">
           <div class="group-title">Воспроизведение</div>
           <div class="group">
-            <div class="row"><span class="row-ic red"><svg class="ic"><use href="#i-wave"/></svg></span><span class="row-main"><span class="row-name">Прогресс в мини-плеере</span><span class="row-meta">Полоса воспроизведения</span></span><button class="switch on" data-setting="progress" type="button" aria-label="Прогресс"></button></div>
-            <div class="row"><span class="row-ic green"><svg class="ic"><use href="#i-next"/></svg></span><span class="row-main"><span class="row-name">Автопереход</span><span class="row-meta">Следующий трек сам</span></span><button class="switch on" data-setting="autonext" type="button" aria-label="Автопереход"></button></div>
-            <div class="row"><span class="row-ic indigo"><svg class="ic"><use href="#i-shuffle"/></svg></span><span class="row-main"><span class="row-name">Перемешивание</span><span class="row-meta">Случайный порядок</span></span><button class="switch" data-setting="shuffle" type="button" aria-label="Перемешивание"></button></div>
+            <div class="row"><span class="row-ic red"><svg class="ic"><use href="#i-wave"/></svg></span><span class="row-main"><span class="row-name">Прогресс в мини-плеере</span><span class="row-meta">Полоса воспроизведения</span></span><button class="switch on" data-setting="progress" type="button" aria-label="Прогресс" aria-checked="true"></button></div>
+            <div class="row"><span class="row-ic green"><svg class="ic"><use href="#i-next"/></svg></span><span class="row-main"><span class="row-name">Автопереход</span><span class="row-meta">Следующий трек сам</span></span><button class="switch on" data-setting="autonext" type="button" aria-label="Автопереход" aria-checked="true"></button></div>
+            <div class="row"><span class="row-ic cyan"><svg class="ic"><use href="#i-download"/></svg></span><span class="row-main"><span class="row-name">Предзагрузка</span><span class="row-meta">Следующий трек без задержки</span></span><button class="switch on" data-setting="prefetch" type="button" aria-label="Предзагрузка" aria-checked="true"></button></div>
+            <div class="row"><span class="row-ic indigo"><svg class="ic"><use href="#i-shuffle"/></svg></span><span class="row-main"><span class="row-name">Перемешивание</span><span class="row-meta">Случайный порядок</span></span><button class="switch" data-setting="shuffle" type="button" aria-label="Перемешивание" aria-checked="false"></button></div>
           </div>
-          <div class="group-title">Качество</div>
+          <div class="group-title">Повтор и качество</div>
           <div class="group">
+            <div class="row"><span class="row-ic purple"><svg class="ic"><use href="#i-repeat"/></svg></span><span class="row-main"><span class="row-name">Повтор</span><span class="row-meta" id="repeatMeta">Выключен</span></span><button class="switch" data-setting="repeat" type="button" aria-label="Повтор" aria-checked="false"></button></div>
             <div class="row"><span class="row-ic blue"><svg class="ic"><use href="#i-music"/></svg></span><span class="row-main"><span class="row-name">Битрейт</span><span class="row-meta">Максимальный доступный</span></span><span class="row-val">Auto</span></div>
-            <div class="row"><span class="row-ic purple"><svg class="ic"><use href="#i-repeat"/></svg></span><span class="row-main"><span class="row-name">Повтор</span><span class="row-meta" id="repeatMeta">Выключен</span></span><button class="switch" data-setting="repeat" type="button" aria-label="Повтор"></button></div>
           </div>
         </section>
 
@@ -370,11 +444,11 @@
           <div class="group-title">Хранилище</div>
           <div class="group">
             <button class="row" data-action="clear-recent" type="button"><span class="row-ic orange"><svg class="ic"><use href="#i-clock"/></svg></span><span class="row-main"><span class="row-name">История поиска</span><span class="row-meta">Запросы на этом устройстве</span></span><span class="row-val">Очистить</span></button>
-            <button class="row" data-action="clear-cache" type="button"><span class="row-ic gray"><svg class="ic"><use href="#i-trash"/></svg></span><span class="row-main"><span class="row-name">Кэш приложения</span><span class="row-meta">Локальные настройки</span></span><span class="row-val">Очистить</span></button>
+            <button class="row" data-action="clear-cache" type="button"><span class="row-ic gray"><svg class="ic"><use href="#i-trash"/></svg></span><span class="row-main"><span class="row-name">Кэш приложения</span><span class="row-meta">Локальные настройки и кэш треков</span></span><span class="row-val">Очистить</span></button>
           </div>
           <div class="group-title">Соединение</div>
           <div class="group">
-            <button class="row" data-action="health" type="button"><span class="row-ic green"><svg class="ic"><use href="#i-refresh"/></svg></span><span class="row-main"><span class="row-name">Проверить источники</span><span class="row-meta" id="healthLabel">Audius, YouTube, Archive…</span></span><span class="row-val" id="healthVal">Проверить</span></button>
+            <button class="row" data-action="health" type="button"><span class="row-ic green"><svg class="ic"><use href="#i-refresh"/></svg></span><span class="row-main"><span class="row-name">Проверить источники</span><span class="row-meta" id="healthLabel">Yandex Music, VK, Audius…</span></span><span class="row-val" id="healthVal">Проверить</span></button>
           </div>
           <div class="group-title">Аккаунт</div>
           <div class="group">
@@ -384,19 +458,17 @@
 
         <section class="settings-pane">
           <div class="about-card">
-            <img src="assets/mp3ier-mark.svg?v=22" alt="" width="72" height="72">
+            <img src="assets/bot-logo.png" alt="" width="72" height="72">
             <b>MP3ier</b>
-            <span>Версия 8 · музыка из открытых источников</span>
+            <span>Версия 9 · музыка из открытых источников</span>
           </div>
           <div class="group-title">Источники</div>
           <div class="group">
             <div class="row"><span class="row-ic red">A</span><span class="row-main"><span class="row-name">Audius</span><span class="row-meta">Быстрый CDN</span></span><span class="dot on"></span></div>
-            <div class="row"><span class="row-ic red"><svg class="ic"><use href="#i-play"/></svg></span><span class="row-main"><span class="row-name">YouTube</span><span class="row-meta">Через yt-dlp-прокси</span></span><span class="dot on"></span></div>
+            <div class="row"><span class="row-ic red">Y</span><span class="row-main"><span class="row-name">Yandex Music</span><span class="row-meta">Каталог и волна</span></span><span class="dot on"></span></div>
+            <div class="row"><span class="row-ic blue">VK</span><span class="row-main"><span class="row-name">VK</span><span class="row-meta">Быстрый поиск и стрим</span></span><span class="dot on"></span></div>
             <div class="row"><span class="row-ic gray">IA</span><span class="row-main"><span class="row-name">Internet Archive</span><span class="row-meta">Открытая музыка</span></span><span class="dot on"></span></div>
             <div class="row"><span class="row-ic purple">M</span><span class="row-main"><span class="row-name">MusicBrainz</span><span class="row-meta">ISRC и метаданные</span></span><span class="dot on"></span></div>
-          </div>
-          <div class="group">
-            <button class="row" data-action="bot" type="button"><span class="row-ic cyan"><svg class="ic"><use href="#i-telegram"/></svg></span><span class="row-main"><span class="row-name">Открыть бота</span><span class="row-meta" id="botLabel2">@mp3ier_bot</span></span><svg class="ic chev"><use href="#i-chev-r"/></svg></button>
           </div>
         </section>
       </div>
@@ -406,6 +478,6 @@
   <div class="toast" id="toast" role="status" aria-live="polite"></div>
 </div>
 
-<script type="module" src="app.js?v=23-20261218-redesign"></script>
+<script type="module" src="app.js?v=25-20261219-custom"></script>
 </body>
 </html>

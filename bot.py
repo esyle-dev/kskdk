@@ -17,7 +17,7 @@
 import ast
 import asyncio
 import base64
-from concurrent.futures import ThreadPoolExecutor, as_completed
+from concurrent.futures import ThreadPoolExecutor, as_completed, wait, FIRST_COMPLETED
 import difflib
 import hashlib
 import hmac
@@ -108,8 +108,9 @@ DISCOGS_TOKEN = os.getenv("DISCOGS_TOKEN", "") or os.getenv("DISCOGS_API_KEY", "
 DISCOGS_BASE_URL = os.getenv("DISCOGS_BASE_URL", "https://api.discogs.com")
 
 # Поисковый «организм»: мягкий/жёсткий дедлайны (сек).
-ORGANISM_SOFT_DEADLINE = float(os.getenv("ORGANISM_SOFT_DEADLINE", "3.0"))
-ORGANISM_HARD_DEADLINE = float(os.getenv("ORGANISM_HARD_DEADLINE", "8.5"))
+ORGANISM_SOFT_DEADLINE = float(os.getenv("ORGANISM_SOFT_DEADLINE", "1.5"))
+ORGANISM_HARD_DEADLINE = float(os.getenv("ORGANISM_HARD_DEADLINE", "5.5"))
+YANDEX_EARLY_GRACE = float(os.getenv("YANDEX_EARLY_GRACE", "1.0"))
 
 # Yandex Music: OAuth-токен + пул российских HTTP(S)-прокси. API отвечает 451
 # с не-RU адресов, поэтому все запросы идут через прокси с фейловером.
@@ -124,8 +125,8 @@ YANDEX_PROXY_COOLDOWN = int(os.getenv("YANDEX_PROXY_COOLDOWN", "90"))
 YANDEX_MAX_ATTEMPTS = max(1, int(os.getenv("YANDEX_MAX_ATTEMPTS", "4")))
 YANDEX_CATALOG_PAGE_SIZE = max(10, min(100, int(os.getenv("YANDEX_CATALOG_PAGE_SIZE", "50"))))
 YANDEX_CATALOG_MAX_PAGES = max(1, int(os.getenv("YANDEX_CATALOG_MAX_PAGES", "20")))
-YANDEX_CATALOG_BUDGET = float(os.getenv("YANDEX_CATALOG_BUDGET", "9.0"))
-WEB_SEARCH_HARD_DEADLINE = float(os.getenv("WEB_SEARCH_HARD_DEADLINE", "12.0"))
+YANDEX_CATALOG_BUDGET = float(os.getenv("YANDEX_CATALOG_BUDGET", "4.0"))
+WEB_SEARCH_HARD_DEADLINE = float(os.getenv("WEB_SEARCH_HARD_DEADLINE", "6.0"))
 
 # VK: неофициальный audio API. Без токена провайдер отключён.
 VK_ACCESS_TOKEN = os.getenv("VK_ACCESS_TOKEN", "")
@@ -155,6 +156,7 @@ DOWNLOAD_DIR = Path(
     os.getenv("AUDIUS_DOWNLOAD_DIR", os.getenv("YM_DOWNLOAD_DIR", str(BASE_DIR / "tmp_downloads")))
 )
 DOWNLOAD_TTL = int(os.getenv("AUDIUS_DOWNLOAD_TTL", os.getenv("YM_DOWNLOAD_TTL", "300")))
+SHARE_TTL = int(os.getenv("YM_SHARE_TTL", "604800"))
 STREAM_CACHE_DIR = Path(os.getenv("YM_STREAM_CACHE_DIR", str(BASE_DIR / "stream_cache")))
 STREAM_CACHE_TTL = int(os.getenv("YM_STREAM_CACHE_TTL", "604800"))
 _YT_DIRECT_CACHE: dict[str, tuple[str, float]] = {}
@@ -438,7 +440,7 @@ def _wave_available(user_id: int) -> bool:
 
 
 def _user_wave(user_id: int, limit: int = 10) -> list[dict]:
-    """Персональная волна: параллельные жанровые подборки с ротацией и разнообразием."""
+    """Персональная волна: параллельные жанровые подборки с ранним выходом."""
     genres = _top_genres(user_id, 4)
     client = PROVIDERS.get("yandex")
     if not genres or client is None:
@@ -465,61 +467,81 @@ def _user_wave(user_id: int, limit: int = 10) -> list[dict]:
             return genre, []
 
     buckets: dict[str, list[dict]] = {}
+    started = time.monotonic()
+
+    def build(allow_recent_artists: bool = False) -> list[dict]:
+        out: list[dict] = []
+        seen: set[str] = set()
+        seen_artists: set[str] = set()
+        max_depth = max((len(items) for items in buckets.values()), default=0)
+
+        def add_track(track: dict, allow_recent_artist: bool = False) -> None:
+            if len(out) >= limit or not isinstance(track, dict):
+                return
+            if not track.get("playable", True) or int(track.get("duration_ms") or 0) < 45000:
+                return
+            key = track_key(track)
+            if not key or key in seen or key in recently_played:
+                return
+            artist = str(track.get("artist") or "").strip().casefold()
+            if artist and (artist in seen_artists or (not allow_recent_artist and artist in recent_artists)):
+                return
+            seen.add(key)
+            if artist:
+                seen_artists.add(artist)
+            out.append(track)
+
+        for depth in range(max_depth):
+            for genre in genres:
+                items = buckets.get(genre) or []
+                if depth < len(items):
+                    add_track(items[depth])
+                    if len(out) >= limit:
+                        return out
+        if len(out) < min(5, limit):
+            for depth in range(max_depth):
+                for genre in genres:
+                    items = buckets.get(genre) or []
+                    if depth < len(items):
+                        add_track(items[depth], allow_recent_artist=True)
+                        if len(out) >= limit:
+                            return out
+        return out
+
     workers = min(4, len(genres))
-    with ThreadPoolExecutor(max_workers=workers, thread_name_prefix="wave") as pool:
-        futures = [pool.submit(fetch, genre) for genre in genres]
-        try:
-            for future in as_completed(futures, timeout=24):
+    pool = ThreadPoolExecutor(max_workers=workers, thread_name_prefix="wave")
+    futures = [pool.submit(fetch, genre) for genre in genres]
+    deadline = started + float(os.getenv("YM_WAVE_DEADLINE", "5.0"))
+    min_ready = min(5, limit)
+    try:
+        pending = set(futures)
+        while pending:
+            left = deadline - time.monotonic()
+            if left <= 0:
+                break
+            done, pending = wait(pending, timeout=min(0.5, left), return_when=FIRST_COMPLETED)
+            if not done:
+                # Ни один жанр ещё не ответил — ждём до дедлайна.
+                continue
+            for future in done:
                 try:
                     genre, tracks = future.result()
                     buckets[genre] = tracks or []
                 except Exception as exc:
                     log.info("Yandex wave worker failed: %s", exc)
-        except TimeoutError:
-            log.info("Yandex wave lookup timed out; using completed genre results")
-
-    # Round-robin across genres avoids returning ten near-identical tracks
-    # from the first genre in the user's listening history.
-    out: list[dict] = []
-    seen: set[str] = set()
-    seen_artists: set[str] = set()
-    max_depth = max((len(items) for items in buckets.values()), default=0)
-
-    def add_track(track: dict, allow_recent_artist: bool = False) -> None:
-        if len(out) >= limit or not isinstance(track, dict):
-            return
-        if not track.get("playable", True) or int(track.get("duration_ms") or 0) < 45000:
-            return
-        key = track_key(track)
-        if not key or key in seen or key in recently_played:
-            return
-        artist = str(track.get("artist") or "").strip().casefold()
-        if artist and (artist in seen_artists or (not allow_recent_artist and artist in recent_artists)):
-            return
-        seen.add(key)
-        if artist:
-            seen_artists.add(artist)
-        out.append(track)
-
-    for depth in range(max_depth):
-        for genre in genres:
-            items = buckets.get(genre) or []
-            if depth < len(items):
-                add_track(items[depth])
-                if len(out) >= limit:
-                    return out
-
-    # If the user has listened to most of the candidates, relax only the
-    # recent-artist exclusion; still never repeat a track from recent history.
-    if len(out) < min(5, limit):
-        for depth in range(max_depth):
-            for genre in genres:
-                items = buckets.get(genre) or []
-                if depth < len(items):
-                    add_track(items[depth], allow_recent_artist=True)
-                    if len(out) >= limit:
-                        return out
-    return out
+            ready = build()
+            # Достаточно треков для мгновенного старта — не ждём остальные жанры.
+            if len(ready) >= min_ready:
+                return ready
+        result = build()
+        if len(result) >= min_ready:
+            return result
+        return build(allow_recent_artists=True)
+    finally:
+        try:
+            pool.shutdown(wait=False, cancel_futures=True)
+        except TypeError:
+            pool.shutdown(wait=False)
 
 
 def track_row_by_deep_id(deep_id: str) -> dict | None:
@@ -595,14 +617,20 @@ WEB_WAVE_CACHE: dict[str, tuple] = {}
 WEB_SUGGEST_CACHE: dict[str, tuple] = {}
 WEB_LYRICS_CACHE: dict[str, tuple] = {}
 SEARCH_CACHE_TTL = 300
+SEARCH_PROVIDER_COOLDOWN = float(os.getenv("SEARCH_PROVIDER_COOLDOWN", "45"))
+SEARCH_PROVIDER_TIMEOUT_COOLDOWN = float(os.getenv("SEARCH_PROVIDER_TIMEOUT_COOLDOWN", "12"))
 TOP_CACHE: dict[str, tuple] = {}
 TOP_CACHE_TTL = 60
 LINK_CACHE: dict[str, tuple] = {}
 LINK_CACHE_TTL = 600
 TRACK_META_CACHE: dict[str, tuple[dict, float]] = {}
 TRACK_META_LOCKS: dict[str, asyncio.Lock] = {}
-TRACK_META_TTL = 8.0
+TRACK_META_TTL = float(os.getenv("YM_TRACK_META_TTL", "1800.0"))
 _SEARCH_INFLIGHT: dict[tuple[str, int], asyncio.Task] = {}
+_WEB_SEARCH_INFLIGHT: dict[str, asyncio.Task] = {}
+_SEARCH_PROVIDER_EXECUTORS: dict[str, ThreadPoolExecutor] = {}
+_SEARCH_PROVIDER_FAIL_UNTIL: dict[str, float] = {}
+_STREAM_BUILD_LOCKS: dict[int, asyncio.Lock] = {}
 _CAPS = 512
 
 # Download stage budgets (seconds). Bounded so a dead CDN/proxy cannot hold a
@@ -948,6 +976,24 @@ class JamendoClient:
             return None
         track = self._normalize(raw[0])
         return track if track["playable"] else None
+
+    def minimal_track_for_row(self, track_id: str, row: dict) -> dict | None:
+        """Быстрый трек из строки БД без сетевого /tracks/{id} для стрима."""
+        if not track_id:
+            return None
+        title = _clean_text(row.get("title") or "?") or "?"
+        artist = _clean_text(row.get("artist") or "")
+        duration_ms = int(row.get("duration_ms") or 0)
+        track = _base_track("yandex", track_id)
+        track.update({
+            "title": title,
+            "artist": artist or "—",
+            "duration_ms": duration_ms,
+            "permalink": f"https://music.yandex.ru/track/{track_id}",
+            "playable": True,
+            "ext": "mp3",
+        })
+        return track
 
     def get_tracks(self, track_ids: list[str]) -> list[dict]:
         out: list[dict] = []
@@ -2292,6 +2338,7 @@ class YandexMusicClient:
         self._sessions: dict[str, requests.Session] = {}
         self._thread_local = threading.local()
         self._library_clients: dict[str | None, object] = {}
+        self._resolved_urls: dict[str, tuple[str, float]] = {}
         self.headers = {
             "Accept": "application/json",
             "User-Agent": "Mozilla/5.0 (Linux; Android 13) AppleWebKit/537.36 Chrome/124 Mobile Safari/537.36",
@@ -2400,26 +2447,48 @@ class YandexMusicClient:
             if not force and self._last_probe and now - self._last_probe < YANDEX_PROBE_TTL:
                 return
             workers = min(16, max(1, len(self.proxies)))
-            with ThreadPoolExecutor(max_workers=workers) as pool:
-                futures = {
-                    pool.submit(self._probe_one, proxy, YANDEX_PROXY_PROBE_TIMEOUT): proxy
-                    for proxy in self.proxies
-                }
+            pool = ThreadPoolExecutor(max_workers=workers, thread_name_prefix="yprobe")
+            futures = {
+                pool.submit(self._probe_one, proxy, YANDEX_PROXY_PROBE_TIMEOUT): proxy
+                for proxy in self.proxies
+            }
+            # Не ждём все 15 прокси: первого(ых) живого достаточно для
+            # немедленного старта запроса, остальные дообследуются в фоне.
+            deadline = time.monotonic() + min(YANDEX_PROXY_PROBE_TIMEOUT, 1.6)
+            need_healthy = 2 if len(self.proxies) > 1 else 1
+            try:
+                pending = set(futures)
+                while pending:
+                    left = deadline - time.monotonic()
+                    if left <= 0:
+                        break
+                    done, pending = wait(
+                        pending, timeout=left, return_when=FIRST_COMPLETED,
+                    )
+                    if not done:
+                        break
+                    for future in done:
+                        try:
+                            future.result()
+                        except Exception:
+                            pass
+                    healthy_now = sum(
+                        1 for p in self.proxies
+                        if self._state[p]["ok"] and self._state[p]["fail_until"] <= time.time()
+                    )
+                    if healthy_now >= need_healthy:
+                        break
+                    if healthy_now >= 1:
+                        # Один живой уже есть — даём совсем немного на второй.
+                        deadline = min(deadline, time.monotonic() + 0.25)
+            except Exception:
+                pass
+            finally:
+                self._last_probe = time.monotonic()
                 try:
-                    for future in as_completed(futures, timeout=YANDEX_PROXY_PROBE_TIMEOUT + 1.5):
-                        try:
-                            future.result()
-                        except Exception:
-                            pass
-                except Exception:
-                    pass
-                for future in futures:
-                    if future.done():
-                        try:
-                            future.result()
-                        except Exception:
-                            pass
-            self._last_probe = time.monotonic()
+                    pool.shutdown(wait=False, cancel_futures=True)
+                except TypeError:
+                    pool.shutdown(wait=False)
             healthy = sum(1 for p in self.proxies if self._state[p]["ok"] and self._state[p]["fail_until"] <= time.time())
             log.info("Yandex Music: проверено прокси %s, доступно %s", len(self.proxies), healthy)
 
@@ -2560,20 +2629,29 @@ class YandexMusicClient:
                 variants.append(translit)
         return list(dict.fromkeys(v for v in variants if v))[:2]
 
-    def _resolve_artist(self, query: str) -> dict | None:
-        seen_ids = set()
-        rows: list[dict] = []
-        for variant in self._artist_variants(query):
+    def _resolve_artist(self, query: str, deadline: float | None = None) -> dict | None:
+        variants = self._artist_variants(query)
+        if not variants:
+            return None
+
+        def lookup(variant: str):
             try:
-                payload = self._request("/search", {
+                return variant, self._request("/search", {
                     "text": variant,
                     "type": "artist",
                     "page": 0,
                     "page-size": 10,
-                })
+                }, deadline=deadline)
             except Exception as exc:
                 log.info("Yandex artist lookup failed (%s): %s", variant[:40], exc)
-                continue
+                return variant, None
+
+        seen_ids: set[str] = set()
+        rows: list[dict] = []
+
+        def add_payload(payload) -> dict | None:
+            if not payload:
+                return None
             result = payload.get("result") or {}
             artist_rows = (((result.get("artists") or {}).get("results")) or [])
             for row in artist_rows:
@@ -2584,10 +2662,35 @@ class YandexMusicClient:
                     continue
                 seen_ids.add(rid)
                 rows.append(row)
-            match = _match_artist(query, rows)
-            if match is not None:
-                return match
-        return None
+            if not rows:
+                return None
+            return _match_artist(query, rows)
+
+        if len(variants) == 1:
+            _variant, payload = lookup(variants[0])
+            return add_payload(payload)
+
+        pool = ThreadPoolExecutor(max_workers=len(variants), thread_name_prefix="yartist")
+        pending = [pool.submit(lookup, v) for v in variants]
+        try:
+            timeout = max(0.3, (deadline - time.monotonic()) if deadline else 5.0)
+            try:
+                for future in as_completed(pending, timeout=timeout):
+                    try:
+                        _variant, payload = future.result()
+                    except Exception:
+                        continue
+                    match = add_payload(payload)
+                    if match is not None:
+                        return match
+            except Exception:
+                pass
+            return _match_artist(query, rows) if rows else None
+        finally:
+            try:
+                pool.shutdown(wait=False, cancel_futures=True)
+            except TypeError:
+                pool.shutdown(wait=False)
 
     @staticmethod
     def _extract_track_rows(payload: dict) -> tuple[list[dict], int, dict]:
@@ -2672,7 +2775,7 @@ class YandexMusicClient:
                 )
                 return page, payload
 
-            pool = ThreadPoolExecutor(max_workers=min(4, len(remaining)))
+            pool = ThreadPoolExecutor(max_workers=min(8, len(remaining)), thread_name_prefix="ycat")
             futures = {pool.submit(fetch_page, page): page for page in remaining}
             try:
                 wait_for = max(0.05, deadline - time.monotonic())
@@ -2741,9 +2844,19 @@ class YandexMusicClient:
         target = max(1, min(int(limit or 10), 1000))
         meta: dict = {"kind": "tracks", "artist": None}
         started = time.monotonic()
+        hard_deadline = started + max(1.0, ORGANISM_HARD_DEADLINE - 0.25)
+        general_pool = ThreadPoolExecutor(max_workers=1, thread_name_prefix="ygen")
+        general_future = general_pool.submit(self._search_general, query, target)
+        def _ignore_general_result(fut):
+            if not fut.cancelled():
+                try:
+                    fut.exception()
+                except Exception:
+                    pass
+        general_future.add_done_callback(_ignore_general_result)
         match = None
         try:
-            match = self._resolve_artist(query)
+            match = self._resolve_artist(query, deadline=hard_deadline)
         except Exception as exc:
             log.info("Yandex artist resolve failed: %s", exc)
         if match is not None:
@@ -2753,7 +2866,7 @@ class YandexMusicClient:
             try:
                 catalog = self._fetch_artist_catalog(
                     artist_id,
-                    budget=YANDEX_CATALOG_BUDGET,
+                    budget=min(YANDEX_CATALOG_BUDGET, max(0.8, hard_deadline - time.monotonic())),
                     max_pages=YANDEX_CATALOG_MAX_PAGES,
                 )
             except Exception as exc:
@@ -2802,14 +2915,24 @@ class YandexMusicClient:
                     time.monotonic() - started,
                 )
                 meta = {"kind": "artist", "artist": artist_meta}
+                try:
+                    general_pool.shutdown(wait=False, cancel_futures=True)
+                except TypeError:
+                    general_pool.shutdown(wait=False)
                 return {"tracks": tracks[:target], "meta": meta}
             meta = {"kind": "tracks", "artist": artist_meta}
 
         try:
-            tracks = self._search_general(query, target)
+            left = max(0.5, hard_deadline - time.monotonic())
+            tracks = general_future.result(timeout=left)
         except Exception as exc:
             log.info("Yandex track search failed: %s", exc)
             tracks = []
+        finally:
+            try:
+                general_pool.shutdown(wait=False, cancel_futures=True)
+            except TypeError:
+                general_pool.shutdown(wait=False)
         log.info(
             "Yandex track search %r: %s results in %.2fs",
             query[:60], len(tracks), time.monotonic() - started,
@@ -2893,10 +3016,73 @@ class YandexMusicClient:
         return self._rotor("user:onyourwave", limit)
 
     def wave_genre(self, genre: str, limit: int = 10) -> list[dict]:
-        genre = re.sub(r"[^a-z0-9_-]+", "", str(genre or "").lower())
-        if not genre:
+        raw = str(genre or "").lower()
+        parts = [p for p in re.split(r"[^a-z0-9]+", raw) if p]
+        candidates: list[str] = []
+        cleaned = re.sub(r"[^a-z0-9_-]+", "", raw)
+        if cleaned:
+            candidates.append(cleaned)
+        if len(parts) > 1:
+            for candidate in ("-".join(parts), parts[0], parts[-1]):
+                if candidate and candidate not in candidates:
+                    candidates.append(candidate)
+        elif parts:
+            candidates.append(parts[0])
+        compact = re.sub(r"[^a-z0-9]+", "", raw)
+        if compact and compact not in candidates:
+            candidates.append(compact)
+        # Yandex-жанры в метаданных часто приходят как "hip-hop/rap", "r&b",
+        # "electronic/dance" — сводим их к известным slug'ам станций.
+        inferred: list[str] = []
+        if "hip" in compact and "hop" in compact or "хип" in raw:
+            inferred.extend(("hip-hop", "hiphop", "rap"))
+        if "rap" in compact or "рэп" in raw:
+            inferred.append("rap")
+        if "rnb" in compact or "r-n-b" in raw or "r&b" in raw or "rb" == compact:
+            inferred.extend(("rnb", "r-n-b"))
+        if any(x in compact for x in ("electronic", "electro", "edm")) or "dance" in compact or "электро" in raw:
+            inferred.extend(("electronic", "electro", "dance"))
+        if any(x in compact for x in ("rock", "metal", "punk", "indie", "pop", "jazz", "classical", "folk", "reggae", "country", "blues", "soul", "funk")):
+            for word in ("rock", "metal", "punk", "indie", "pop", "jazz", "classical", "folk", "reggae", "country", "blues", "soul", "funk"):
+                if word in compact:
+                    inferred.append(word)
+        for candidate in inferred:
+            if candidate and candidate not in candidates:
+                candidates.append(candidate)
+        if inferred:
+            # Сначала пробуем осмысленные жанровые slug'и, потом обрезанные
+            # варианты вроде "rb"/"r"/"b" из составных названий.
+            preferred = [c for c in inferred if c in candidates]
+            candidates = list(dict.fromkeys(
+                preferred + [c for c in candidates if c not in preferred]
+            ))
+        aliases = {
+            "hip-hop": ("hiphop", "rap"),
+            "hiphop": ("hip-hop", "rap"),
+            "rap": ("hip-hop", "hiphop"),
+            "rnb": ("r-n-b",),
+            "r-n-b": ("rnb",),
+            "r&b": ("rnb", "r-n-b"),
+            "electronic": ("electro", "dance"),
+            "electro": ("electronic", "dance"),
+            "dance": ("electronic", "electro"),
+        }
+        for base in list(candidates):
+            for alias in aliases.get(base, ()):
+                if alias not in candidates:
+                    candidates.append(alias)
+        if not candidates:
             return []
-        return self._rotor(f"genre:{genre}", limit)
+        last_error = None
+        for slug in candidates[:6]:
+            try:
+                return self._rotor(f"genre:{slug}", limit)
+            except Exception as exc:
+                last_error = exc
+                log.info("Yandex wave_genre %s failed (%s)", slug, exc)
+        if last_error:
+            raise last_error
+        return []
 
     def suggest(self, query: str, limit: int = 8) -> list[str]:
         payload = self._request("/search", {
@@ -2988,14 +3174,26 @@ class YandexMusicClient:
             log.info("Yandex Music stream resolve failed: %s", e)
             return None
 
-    def resolve_stream(self, track: dict) -> str | None:
+    def invalidate_stream_url(self, track_id: str) -> None:
+        with self._lock:
+            self._resolved_urls.pop(str(track_id or ""), None)
+
+    def resolve_stream(self, track: dict, force: bool = False) -> str | None:
         track_id = str(track.get("id") or "")
         if not track_id:
             return None
+        now = time.monotonic()
+        if not force:
+            with self._lock:
+                cached = self._resolved_urls.get(track_id)
+            if cached and now - cached[1] < 1800:
+                return cached[0]
         # REST-first: библиотека yandex_music инициализируется медленно и не
         # должна добавлять секунды к каждому скачиванию.
         direct = self._resolve_stream_rest(track_id)
         if direct:
+            with self._lock:
+                self._resolved_urls[track_id] = (direct, time.monotonic())
             return direct
         try:
             def run(client):
@@ -3015,6 +3213,8 @@ class YandexMusicClient:
                 return str(best.direct_link)
             direct = self._library_call(run)
             if direct:
+                with self._lock:
+                    self._resolved_urls[track_id] = (direct, time.monotonic())
                 return direct
         except Exception as exc:
             log.info("Yandex library resolve failed: %s", exc)
@@ -4451,6 +4651,29 @@ async def _search_all_shared_detailed(query: str, limit: int) -> dict:
     return await _search_inflight(query, limit)
 
 
+def _search_executor(provider_name: str) -> ThreadPoolExecutor:
+    """Отдельный пул на провайдера: зависший сервис не блокирует остальные."""
+    name = provider_name or "unknown"
+    pool = _SEARCH_PROVIDER_EXECUTORS.get(name)
+    if pool is None:
+        pool = ThreadPoolExecutor(max_workers=2, thread_name_prefix=f"search-{name}")
+        _SEARCH_PROVIDER_EXECUTORS[name] = pool
+    return pool
+
+
+def _provider_cooldown_remaining(provider_name: str) -> float:
+    if not provider_name:
+        return 0.0
+    return max(0.0, _SEARCH_PROVIDER_FAIL_UNTIL.get(provider_name, 0.0) - time.monotonic())
+
+
+def _mark_provider_failure(provider_name: str, timeout: bool = False) -> None:
+    if not provider_name:
+        return
+    cooldown = SEARCH_PROVIDER_TIMEOUT_COOLDOWN if timeout else SEARCH_PROVIDER_COOLDOWN
+    _SEARCH_PROVIDER_FAIL_UNTIL[provider_name] = time.monotonic() + max(1.0, float(cooldown))
+
+
 def _provider_search_detailed(provider, query: str, limit: int) -> dict:
     detailed = getattr(provider, "search_detailed", None)
     if callable(detailed):
@@ -4469,6 +4692,7 @@ async def search_all_detailed(query: str, limit: int = RESULTS_LIMIT) -> dict:
     providers = list(PROVIDERS.values())
     if not providers:
         return {"tracks": [], "meta": {"kind": "tracks", "artist": None, "complete": False}}
+    started = time.monotonic()
     per = max(12, min(limit, 50))
     hard = max(
         2.0, ORGANISM_HARD_DEADLINE, YANDEX_CATALOG_BUDGET + 1.2,
@@ -4478,20 +4702,43 @@ async def search_all_detailed(query: str, limit: int = RESULTS_LIMIT) -> dict:
     soft = max(0.5, min(ORGANISM_SOFT_DEADLINE, hard))
 
     tasks: dict[asyncio.Task, object] = {}
+    loop = asyncio.get_running_loop()
+    skipped: list[str] = []
     for provider in providers:
         if getattr(provider, "search_enabled", True) is False:
+            continue
+        pname = getattr(provider, "name", "?")
+        if _provider_cooldown_remaining(pname) > 0:
+            # Провайдер недавно упал: не тратим на него бюджет запроса.
+            skipped.append(pname)
             continue
         detailed_provider = callable(getattr(provider, "search_detailed", None))
         provider_limit = max(limit, per) if detailed_provider else per
         task = asyncio.create_task(asyncio.wait_for(
-            asyncio.to_thread(_provider_search_detailed, provider, query, provider_limit),
+            loop.run_in_executor(
+                _search_executor(pname),
+                _provider_search_detailed, provider, query, provider_limit,
+            ),
             timeout=hard,
         ))
         tasks[task] = provider
 
+    def _empty_result() -> dict:
+        return {
+            "tracks": [],
+            "meta": {
+                "kind": "tracks", "artist": None, "complete": False,
+                "failed": sorted(set(skipped)), "timed_out": [],
+                "skipped": sorted(set(skipped)),
+            },
+        }
+
+    if not tasks:
+        return _empty_result()
+
     collected: list[dict] = []
     provider_meta: dict[str, dict] = {}
-    failed: list[str] = []
+    failed: list[str] = list(skipped)
     timed_out: list[str] = []
 
     def _take(done) -> None:
@@ -4502,10 +4749,13 @@ async def search_all_detailed(query: str, limit: int = RESULTS_LIMIT) -> dict:
                 result = task.result()
             except Exception as e:
                 failed.append(pname)
-                if _is_timeout_error(e):
+                is_timeout = _is_timeout_error(e)
+                if is_timeout:
                     timed_out.append(pname)
+                _mark_provider_failure(pname, timeout=is_timeout)
                 log.warning("%s: поиск не удался: %s", pname, e)
                 continue
+            _SEARCH_PROVIDER_FAIL_UNTIL.pop(pname, None)
             if isinstance(result, dict):
                 raw_tracks = result.get("tracks") or []
                 meta = result.get("meta")
@@ -4530,27 +4780,44 @@ async def search_all_detailed(query: str, limit: int = RESULTS_LIMIT) -> dict:
         return False
 
     playable = sum(1 for t in collected if t.get("playable", True))
-    need = max(6, min(limit, 40))
-    if pending and (playable < need or _pending_has_detailed(pending)):
-        deadline = time.monotonic() + max(0.1, hard - soft)
-        while pending and (playable < need or _pending_has_detailed(pending)):
-            left = deadline - time.monotonic()
-            if left <= 0:
+    need = max(6, min(int(limit), 24))
+    deadline = started + hard
+    grace_deadline = min(deadline, started + soft + max(0.1, YANDEX_EARLY_GRACE))
+    early_enough = False
+    while pending:
+        now = time.monotonic()
+        left = deadline - now
+        if left <= 0:
+            break
+        if playable >= need:
+            if _pending_has_detailed(pending):
+                grace_left = grace_deadline - now
+                if grace_left <= 0:
+                    early_enough = True
+                    break
+                wait_timeout = min(0.25, left, grace_left)
+            else:
+                early_enough = True
                 break
-            done2, pending = await asyncio.wait(
-                pending, timeout=min(0.25, left),
-                return_when=asyncio.FIRST_COMPLETED,
-            )
-            if done2:
-                _take(done2)
-                playable = sum(1 for t in collected if t.get("playable", True))
+        else:
+            wait_timeout = min(0.25, left)
+        done2, pending = await asyncio.wait(
+            pending, timeout=max(0.02, wait_timeout),
+            return_when=asyncio.FIRST_COMPLETED,
+        )
+        if done2:
+            _take(done2)
+            playable = sum(1 for t in collected if t.get("playable", True))
     for task in pending:
         provider = tasks[task]
+        pname = getattr(provider, "name", "?")
         if _pending_has_detailed([task]):
-            provider_meta.setdefault(getattr(provider, "name", "?"), {})
+            provider_meta.setdefault(pname, {})
         if not task.done():
-            failed.append(getattr(provider, "name", "?"))
-            timed_out.append(getattr(provider, "name", "?"))
+            failed.append(pname)
+            timed_out.append(pname)
+            if not early_enough:
+                _mark_provider_failure(pname, timeout=True)
         task.cancel()
 
     yandex_meta = provider_meta.get("yandex") or {}
@@ -4561,6 +4828,7 @@ async def search_all_detailed(query: str, limit: int = RESULTS_LIMIT) -> dict:
         "complete": False,
         "timed_out": sorted(set(timed_out)),
         "failed": sorted(set(failed)),
+        "skipped": sorted(set(skipped)),
     }
 
     # Точный артист: оставляем его каталог и совпадающие треки других
@@ -5061,7 +5329,7 @@ async def get_thumbnail(track: dict, dst: Path) -> Path | None:
     return None
 
 
-async def fetch_track_obj(row: dict) -> dict | None:
+async def fetch_track_obj(row: dict, fast: bool = False) -> dict | None:
     """Строка БД -> короткий кэш метаданных провайдера."""
     key = str(row.get("track_id") or "")
     if not key:
@@ -5076,6 +5344,15 @@ async def fetch_track_obj(row: dict) -> dict | None:
     cached = TRACK_META_CACHE.get(cache_key)
     if cached and now - cached[1] < TRACK_META_TTL:
         return dict(cached[0])
+    if fast:
+        minimal = getattr(provider, "minimal_track_for_row", None)
+        if minimal is not None:
+            try:
+                track = await asyncio.to_thread(minimal, native_id, row)
+            except Exception:
+                track = None
+            if track is not None:
+                return dict(track)
 
     if len(TRACK_META_LOCKS) > _CAPS:
         for old_key, old_lock in list(TRACK_META_LOCKS.items()):
@@ -5596,37 +5873,16 @@ def _web_track(track: dict, row: dict) -> dict:
         "cover": cover_url(track, "480x480"),
         "provider": track.get("provider"),
         "src": track.get("provider"),
+        "key": track.get("key") or f"{track.get('provider') or ''}:{track.get('id') or ''}",
         "genre": track.get("genre"),
         "isrc": track.get("isrc"),
     }
 
 
-async def web_search(request: web.Request) -> web.Response:
-    if _session_user(request) is None:
-        return _json_error("Войдите через Telegram, чтобы открыть MP3ier.", 401)
-    if _rate_limited(request, "search", 40):
-        return _json_error("Слишком много запросов. Подождите минуту.", 429)
-    if not PROVIDERS:
-        return _json_error("Сервис ещё поднимается. Попробуйте через минуту.", 503)
-
-    query = (request.query.get("q") or "").strip()[:140]
-    if not query:
-        return _json_error("Введите название трека или исполнителя.", 400)
-
-    cache_key = " ".join(query.casefold().split())
-    cached = _cache_get(WEB_SEARCH_CACHE, cache_key, SEARCH_CACHE_TTL)
-    if cached is not None:
-        return web.json_response(cached)
-
+async def _compute_web_search(cache_key: str, query: str) -> dict:
+    """Фоновый расчёт выдачи: доводит поиск и кэш до конца даже при обрыве клиента."""
     started = time.monotonic()
-    try:
-        result = await _search_all_shared_detailed(query, WEB_RESULTS_LIMIT)
-    except AudiusAuthError:
-        return _json_error("Ключ Audius API недействителен.", 502)
-    except Exception:
-        log.exception("web search failed")
-        return _json_error("Не удалось выполнить поиск. Попробуйте ещё раз.", 502)
-
+    result = await _search_all_shared_detailed(query, WEB_RESULTS_LIMIT)
     tracks = result.get("tracks") or []
     meta = result.get("meta") if isinstance(result.get("meta"), dict) else {
         "kind": "tracks", "artist": None, "complete": False,
@@ -5654,8 +5910,52 @@ async def web_search(request: web.Request) -> web.Response:
         meta.get("limited_reason") or (artist_meta or {}).get("limited_reason"),
         meta.get("failed"), meta.get("timed_out"),
     )
-
     _cache_put(WEB_SEARCH_CACHE, cache_key, payload, SEARCH_CACHE_TTL)
+    return payload
+
+
+async def web_search(request: web.Request) -> web.Response:
+    if _session_user(request) is None:
+        return _json_error("Войдите через Telegram, чтобы открыть MP3ier.", 401)
+    if _rate_limited(request, "search", 40):
+        return _json_error("Слишком много запросов. Подождите минуту.", 429)
+    if not PROVIDERS:
+        return _json_error("Сервис ещё поднимается. Попробуйте через минуту.", 503)
+
+    query = (request.query.get("q") or "").strip()[:140]
+    if not query:
+        return _json_error("Введите название трека или исполнителя.", 400)
+
+    cache_key = " ".join(query.casefold().split())
+    cached = _cache_get(WEB_SEARCH_CACHE, cache_key, SEARCH_CACHE_TTL)
+    if cached is not None:
+        return web.json_response(cached)
+
+    task = _WEB_SEARCH_INFLIGHT.get(cache_key)
+    if task is None or task.done():
+        task = asyncio.create_task(_compute_web_search(cache_key, query))
+        _WEB_SEARCH_INFLIGHT[cache_key] = task
+
+        def _cleanup(done):
+            if _WEB_SEARCH_INFLIGHT.get(cache_key) is done:
+                _WEB_SEARCH_INFLIGHT.pop(cache_key, None)
+            if not done.cancelled():
+                try:
+                    done.exception()
+                except Exception:
+                    pass
+
+        task.add_done_callback(_cleanup)
+
+    try:
+        payload = await asyncio.shield(task)
+    except AudiusAuthError:
+        return _json_error("Ключ Audius API недействителен.", 502)
+    except asyncio.CancelledError:
+        raise
+    except Exception:
+        log.exception("web search failed")
+        return _json_error("Не удалось выполнить поиск. Попробуйте ещё раз.", 502)
     return web.json_response(payload)
 
 
@@ -5957,10 +6257,15 @@ async def web_yt_health(request: web.Request) -> web.Response:
             version = (proc.stdout or "").strip()
         except Exception:
             version = ""
+    active = sorted(
+        name for name, provider in PROVIDERS.items()
+        if getattr(provider, "search_enabled", True) is not False
+    )
     return web.json_response({
-        "ok": bool(ytdlp),
+        "ok": bool(active or PROVIDERS),
+        "ytdlp_ok": bool(ytdlp),
         "ytdlp": version or YTDLP_BIN,
-        "providers": sorted(PROVIDERS),
+        "providers": active or sorted(PROVIDERS),
         "clients": list(_YTDLP_CLIENTS),
     })
 
@@ -6058,10 +6363,22 @@ async def web_listen(request: web.Request) -> web.Response:
     user["username"] = str(session.get("username") or "")
     user["avatar"] = str(session.get("photo_url") or "")
     user["seconds"] = int(user["seconds"] or 0) + seconds
-    if track:
+    if isinstance(track, dict):
         history = [t for t in (user["history"] or []) if t.get("id") != track.get("id")]
         history.insert(0, track)
         user["history"] = history[:30]
+        genre = str(track.get("genre") or "").strip().lower()
+        listen_key = track.get("key")
+        if genre and listen_key:
+            try:
+                _record_listen(user_id, {
+                    "key": str(listen_key),
+                    "genre": genre,
+                    "artist": track.get("artist") or "",
+                    "title": track.get("title") or "",
+                })
+            except Exception:
+                log.info("web_listen record genre failed")
     _save_mp3ier_user(user_id, user["name"], user["username"], user["avatar"], user["seconds"], user["likes"], user["playlists"], user["history"])
     return web.json_response({"seconds": user["seconds"]})
 
@@ -6245,6 +6562,62 @@ async def web_playlist_cover(request: web.Request) -> web.Response:
     })
 
 
+def _row_fallback_track(row: dict) -> dict | None:
+    """Минимальный трек из строки БД, если метаданные провайдера недоступны."""
+    key = str(row.get("track_id") or "")
+    if not key:
+        return None
+    provider_name, native_id = _split_key(key)
+    native = str(native_id or "")
+    track = _base_track(provider_name, native)
+    track.update({
+        "title": _clean_text(row.get("title") or "?") or "?",
+        "artist": _clean_text(row.get("artist") or "") or "—",
+        "duration_ms": int(row.get("duration_ms") or 0),
+        "playable": True,
+    })
+    return track
+
+
+def _stream_cache_if_ready(row_id: int) -> Path | None:
+    cache_path = STREAM_CACHE_DIR / f"{row_id}.mp3"
+    try:
+        if cache_path.is_file() and cache_path.stat().st_size > 1024:
+            return cache_path
+    except OSError:
+        pass
+    return None
+
+
+def _store_stream_cache(src: Path, row_id: int) -> None:
+    """Атомарно сохраняет полный MP3 в кэш стримов."""
+    try:
+        if not src.is_file() or src.stat().st_size <= 1024:
+            return
+        STREAM_CACHE_DIR.mkdir(parents=True, exist_ok=True)
+        target = STREAM_CACHE_DIR / f"{row_id}.mp3"
+        tmp_path = None
+        try:
+            with tempfile.NamedTemporaryFile(
+                prefix=f"{row_id}.", suffix=".part",
+                dir=STREAM_CACHE_DIR, delete=False,
+            ) as tmp:
+                tmp_path = Path(tmp.name)
+                with src.open("rb") as fh:
+                    shutil.copyfileobj(fh, tmp, 1024 * 1024)
+            if tmp_path.stat().st_size > 1024:
+                os.replace(tmp_path, target)
+                tmp_path = None
+        finally:
+            if tmp_path is not None:
+                try:
+                    tmp_path.unlink(missing_ok=True)
+                except OSError:
+                    pass
+    except OSError as exc:
+        log.info("stream cache store failed id=%s: %s", row_id, exc)
+
+
 async def web_prepare(request: web.Request) -> web.Response:
     if _session_user(request) is None:
         return _json_error("Войдите через Telegram, чтобы слушать музыку.", 401)
@@ -6268,16 +6641,12 @@ async def web_prepare(request: web.Request) -> web.Response:
     prepared = False
     prepare_started = time.monotonic()
     try:
-        track = await fetch_track_obj(row)
+        cache_src = _stream_cache_if_ready(row_id)
+        track = await fetch_track_obj(row, fast=bool(cache_src))
+        if track is None:
+            track = _row_fallback_track(row) if cache_src is not None else None
         if track is None:
             return _json_error("Трек недоступен.", 404)
-        cache_path = STREAM_CACHE_DIR / f"{row_id}.mp3"
-        cache_src: Path | None = None
-        try:
-            if cache_path.is_file() and cache_path.stat().st_size > 1024:
-                cache_src = cache_path
-        except OSError:
-            cache_src = None
         if cache_src is not None:
             copy_started = time.monotonic()
             await asyncio.to_thread(shutil.copyfile, cache_src, path)
@@ -6287,6 +6656,7 @@ async def web_prepare(request: web.Request) -> web.Response:
             )
         else:
             await download_track(track, path)
+            await asyncio.to_thread(_store_stream_cache, path, row_id)
         if not path.exists() or path.stat().st_size <= 1024:
             raise RuntimeError("пустой файл")
         tag_started = time.monotonic()
@@ -6447,23 +6817,43 @@ async def web_stream(request: web.Request) -> web.StreamResponse:
         return web.Response(status=404, text="Not found")
 
     cache_path = STREAM_CACHE_DIR / f"{row_id}.mp3"
-    try:
-        if cache_path.is_file() and cache_path.stat().st_size > 1024:
-            return web.FileResponse(cache_path, headers={
+    cached = _stream_cache_if_ready(row_id)
+    if cached is not None:
+        return web.FileResponse(cached, headers={
+            "Content-Type": "audio/mpeg",
+            "Accept-Ranges": "bytes",
+            "Cache-Control": "private, max-age=86400",
+            "X-Content-Type-Options": "nosniff",
+        })
+
+    range_header = request.headers.get("Range") or ""
+    full_request = not range_header or range_header.strip() == "bytes=0-"
+    build_lock: asyncio.Lock | None = None
+    lock_acquired = False
+    if full_request:
+        build_lock = _STREAM_BUILD_LOCKS.get(row_id)
+        if build_lock is None:
+            build_lock = asyncio.Lock()
+            _STREAM_BUILD_LOCKS[row_id] = build_lock
+        await build_lock.acquire()
+        lock_acquired = True
+        cached = _stream_cache_if_ready(row_id)
+        if cached is not None:
+            build_lock.release()
+            lock_acquired = False
+            return web.FileResponse(cached, headers={
                 "Content-Type": "audio/mpeg",
                 "Accept-Ranges": "bytes",
                 "Cache-Control": "private, max-age=86400",
                 "X-Content-Type-Options": "nosniff",
             })
-    except OSError:
-        pass
 
     try:
-        provider, _ = _split_key(str(row.get("track_id") or ""))
-        track = await fetch_track_obj(row)
+        provider_name, _ = _split_key(str(row.get("track_id") or ""))
+        track = await fetch_track_obj(row, fast=(provider_name == "yandex"))
         if track is None:
             return web.Response(status=404, text="Not found")
-        provider = str(track.get("provider") or provider)
+        provider = str(track.get("provider") or provider_name)
         client = PROVIDERS.get(provider)
         url = str(track.get("download_url") or track.get("stream_url") or "")
         if provider == "youtube":
@@ -6506,14 +6896,17 @@ async def web_stream(request: web.Request) -> web.StreamResponse:
             })
         resolve = getattr(client, "resolve_stream", None)
         if provider in {"yandex", "vk"} and resolve is not None:
-            # Refresh expiring provider URLs for every new playback request.
-            url = await asyncio.to_thread(resolve, track) or url
+            try:
+                url = await asyncio.to_thread(resolve, track) or url
+            except Exception as exc:
+                log.info("Mini App: stream resolve failed id=%s: %s", row_id, exc)
         elif not url.startswith("https://") and resolve is not None:
-            url = await asyncio.to_thread(resolve, track) or ""
+            try:
+                url = await asyncio.to_thread(resolve, track) or ""
+            except Exception:
+                url = ""
         if not url.startswith("https://"):
             return web.Response(status=404, text="Not found")
-        range_header = request.headers.get("Range") or ""
-        full_request = not range_header or range_header.strip() == "bytes=0-"
         if full_request:
             try:
                 await asyncio.to_thread(
@@ -6526,31 +6919,52 @@ async def web_stream(request: web.Request) -> web.StreamResponse:
         if open_audio is None:
             log.info("Mini App: stream id=%s provider=%s (redirect)", row_id, provider)
             return web.HTTPFound(url, headers={"Cache-Control": "no-store"})
+        # Для полного запроса не передаём Range наверх: тогда провайдер
+        # отдаёт 200 и поток можно целиком сохранить в кэш.
+        upstream_range = None if full_request else range_header
         try:
-            upstream = await asyncio.to_thread(open_audio, url, request.headers.get("Range"))
+            upstream = await asyncio.to_thread(open_audio, url, upstream_range)
         except Exception:
             if provider not in {"yandex", "vk"} or resolve is None:
                 raise
+            invalidate = getattr(client, "invalidate_stream_url", None)
+            if callable(invalidate):
+                try:
+                    invalidate(str(track.get("id") or ""))
+                except Exception:
+                    pass
             fresh_url = await asyncio.to_thread(resolve, track)
             if not fresh_url or fresh_url == url:
                 raise
             url = fresh_url
-            upstream = await asyncio.to_thread(open_audio, url, request.headers.get("Range"))
-        log.info("Mini App: stream id=%s provider=%s (proxy)", row_id, provider)
+            upstream = await asyncio.to_thread(open_audio, url, upstream_range)
+        log.info("Mini App: stream id=%s provider=%s (proxy full=%s)", row_id, provider, int(full_request))
         ctype = (upstream.headers.get("Content-Type") or "").lower()
         if "audio" not in ctype:
             ctype = "audio/mpeg"
-        # Не сохраняем частичный upstream-ответ как полный MP3.
-        cacheable = (
-            full_request
-            and upstream.status_code == 200
-            and not upstream.headers.get("Content-Range")
+        content_range = upstream.headers.get("Content-Range") or ""
+        complete_range = False
+        range_total: int | None = None
+        if content_range:
+            match = re.match(r"bytes\s+(\d+)-(\d+)/(\d+)", content_range.strip())
+            if match:
+                r_start, r_end, r_total = (int(match.group(1)), int(match.group(2)), int(match.group(3)))
+                if r_start == 0 and r_total > 0 and r_end == r_total - 1:
+                    complete_range = True
+                    range_total = r_total
+        cacheable = bool(
+            full_request and (
+                (upstream.status_code == 200 and not content_range)
+                or (upstream.status_code == 206 and complete_range)
+            )
         )
         upstream_length = upstream.headers.get("Content-Length")
         try:
             expected_length = int(upstream_length) if upstream_length else None
         except (TypeError, ValueError):
             expected_length = None
+        if complete_range:
+            expected_length = range_total
         headers = {
             "Content-Type": ctype,
             "Accept-Ranges": "bytes",
@@ -6617,6 +7031,10 @@ async def web_stream(request: web.Request) -> web.StreamResponse:
     except Exception:
         log.exception("web stream failed (track id=%s)", row_id)
         return web.Response(status=404, text="Not found")
+    finally:
+        if lock_acquired and build_lock is not None:
+            build_lock.release()
+
 
 def _parse_range(header: str, size: int) -> tuple[int, int] | None:
     if not header or not header.startswith("bytes="):
@@ -6648,6 +7066,16 @@ def _public_file_url(request: web.Request, token: str) -> str:
     scheme = request.headers.get("X-Forwarded-Proto") or request.scheme
     host = request.headers.get("X-Forwarded-Host") or request.host
     prefix = (request.headers.get("X-Forwarded-Prefix") or "").rstrip("/")
+    if not prefix:
+        original = (
+            request.headers.get("X-Original-URI")
+            or request.headers.get("X-Forwarded-Uri")
+            or ""
+        )
+        if "/api/" in original:
+            prefix = original.split("/api/", 1)[0].rstrip("/")
+        elif original.startswith("/"):
+            prefix = original.rstrip("/")
     return f"{scheme}://{host}{prefix}/api/pub/{token}"
 
 
@@ -6674,14 +7102,22 @@ async def web_share(request: web.Request) -> web.Response:
     row = track_row_by_id(row_id)
     if row is None:
         return _json_error("Трек не найден.", 404)
-    track = await fetch_track_obj(row)
+    cache_src = _stream_cache_if_ready(row_id)
+    track = await fetch_track_obj(row, fast=bool(cache_src))
+    if track is None:
+        track = _row_fallback_track(row) if cache_src is not None else None
     if track is None:
         return _json_error("Трек недоступен.", 404)
 
     token = secrets.token_urlsafe(24)
     path = DOWNLOAD_DIR / f"{token}.mp3"
     try:
-        await download_track(track, path)
+        if cache_src is not None:
+            await asyncio.to_thread(shutil.copyfile, cache_src, path)
+            log.info("Mini App: share reused stream cache id=%s", row_id)
+        else:
+            await download_track(track, path)
+            await asyncio.to_thread(_store_stream_cache, path, row_id)
         if not path.exists() or path.stat().st_size <= 1024:
             raise RuntimeError("пустой файл")
         await asyncio.to_thread(tag_mp3, path, row, track)
@@ -6691,6 +7127,7 @@ async def web_share(request: web.Request) -> web.Response:
         duration = int((row.get("duration_ms") or track.get("duration_ms") or 0) // 1000)
         DOWNLOAD_META[token] = {
             "filename": filename, "title": title, "artist": artist, "ts": time.time(),
+            "expires": time.time() + max(DOWNLOAD_TTL, SHARE_TTL),
         }
         try:
             os.chmod(path, 0o600)
@@ -6704,16 +7141,21 @@ async def web_share(request: web.Request) -> web.Response:
             if pub_url:
                 try:
                     from aiogram.types import InlineQueryResultAudio
+                    thumb_url = inline_thumbnail_url(track)
+                    result_kwargs = {
+                        "id": token[:64],
+                        "audio_url": pub_url,
+                        "title": (title or "?")[:64],
+                        "performer": (artist or "?")[:64],
+                        "audio_duration": duration or None,
+                    }
+                    if thumb_url:
+                        result_kwargs["thumbnail_url"] = thumb_url
                     prepared = await bot.save_prepared_inline_message(
                         user_id=user_id,
-                        result=InlineQueryResultAudio(
-                            id=token[:64],
-                            audio_url=pub_url,
-                            title=(title or "?")[:64],
-                            performer=(artist or "?")[:64],
-                            audio_duration=duration or None,
-                        ),
+                        result=InlineQueryResultAudio(**result_kwargs),
                         allow_user_chats=True,
+                        allow_bot_chats=True,
                         allow_group_chats=True,
                         allow_channel_chats=True,
                     )
@@ -7074,7 +7516,10 @@ async def temp_cleanup_loop() -> None:
                         mtime = path.stat().st_mtime
                     except FileNotFoundError:
                         continue
-                    if now - mtime > DOWNLOAD_TTL:
+                    meta = DOWNLOAD_META.get(path.stem) or {}
+                    expires = meta.get("expires")
+                    expired = (now > float(expires)) if expires else (now - mtime > DOWNLOAD_TTL)
+                    if expired:
                         _secure_delete(path)
                         DOWNLOAD_META.pop(path.stem, None)
             if STREAM_CACHE_DIR.exists():
@@ -7477,6 +7922,13 @@ async def providers_init_loop() -> None:
         try:
             PROVIDERS = await asyncio.to_thread(_init_providers)
             log.info("Провайдеры готовы: %s", ", ".join(PROVIDERS))
+            yandex_client = PROVIDERS.get("yandex")
+            probe = getattr(yandex_client, "_probe_proxies", None)
+            if callable(probe):
+                threading.Thread(
+                    target=probe, kwargs={"force": False},
+                    daemon=True, name="yandex-probe-warmup",
+                ).start()
             return
         except Exception as e:
             log.warning("Провайдеры недоступны (%s); повтор через %ss", e, backoff)

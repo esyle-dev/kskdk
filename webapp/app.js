@@ -36,12 +36,23 @@ const MOODS = [
 const SUGGESTIONS = ['Хиты', 'Chill', 'Phonk', 'Рэп', 'Инди', 'Рок'];
 
 const THEME_COLORS = { light: '#f4f5f7', dark: '#0f1115' };
+const ACCENTS = ['ink', 'blue', 'violet', 'green', 'rose', 'amber'];
+const FONT_SIZES = ['sm', 'md', 'lg'];
+const RADII = ['sm', 'md', 'lg'];
+const HERO_SPINS = ['slow', 'normal', 'fast'];
+
+const pickOption = (value, options, fallback) => (options.includes(value) ? value : fallback);
 
 const settings = {
   theme: LS.get('theme', 'light') === 'dark' ? 'dark' : 'light',
+  accent: pickOption(LS.get('accent', 'ink'), ACCENTS, 'ink'),
+  font: pickOption(LS.get('font', 'md'), FONT_SIZES, 'md'),
+  radius: pickOption(LS.get('radius', 'md'), RADII, 'md'),
+  heroSpin: pickOption(LS.get('hero-spin', 'normal'), HERO_SPINS, 'normal'),
   anim: LS.get('anim', '1') !== '0',
   progress: LS.get('progress', '1') !== '0',
   autonext: LS.get('autonext', '1') !== '0',
+  prefetch: LS.get('prefetch', '1') !== '0',
   shuffle: LS.get('shuffle', '0') === '1',
   repeat: false,
 };
@@ -71,6 +82,7 @@ const state = {
   libTab: 'likes',
   libPlaylist: null,
   settingsTab: 0,
+  playlistBusy: false,
   config: {},
   trendingLoading: false,
   pollTimer: 0,
@@ -83,8 +95,13 @@ const state = {
   progressRaf: 0,
 };
 
-const audio = new Audio();
-audio.preload = 'auto';
+let audio = null;
+const AUDIO_CACHE_MAX = 8;
+const audioCache = new Map();
+const searchClientCache = new Map();
+const SEARCH_CACHE_TTL = 5 * 60 * 1000;
+const waveClientCache = { ts: 0, list: [] };
+const WAVE_CACHE_TTL = 90 * 1000;
 
 function loadRepeatMode() {
   const stored = LS.get('repeat-mode', '');
@@ -95,7 +112,6 @@ function loadRepeatMode() {
 }
 
 let repeatMode = loadRepeatMode();
-audio.loop = repeatMode === 'one';
 settings.repeat = repeatMode !== 'off';
 
 function saveRepeatMode() {
@@ -103,7 +119,6 @@ function saveRepeatMode() {
   LS.set('repeat', repeatMode !== 'off' ? '1' : '0');
   LS.set('repeat-one', repeatMode === 'one' ? '1' : '0');
   state.settings.repeat = repeatMode !== 'off';
-  audio.loop = repeatMode === 'one';
 }
 
 function cycleRepeatMode() {
@@ -266,7 +281,6 @@ function updateAvatars() {
   applyAvatar($('homeAvatar'), me.avatar, me.name);
   applyAvatar($('tabAvatar'), me.avatar, me.name);
   applyAvatar($('profileAvatar'), me.avatar, me.name);
-  applyAvatar($('setAvatar'), me.avatar, me.name);
 }
 
 async function getLottie() {
@@ -584,24 +598,36 @@ function stopPolling() {
 async function pollLogin(code, expires) {
   stopPolling();
   state.pollDeadline = Date.now() + Math.max(30, Number(expires) || 300) * 1000;
-  state.pollTimer = setInterval(async () => {
+  let busy = false;
+  const expireNote = () => {
+    const note = $('loginNote');
+    if (note) note.textContent = 'Ссылка устарела — попробуй снова';
+  };
+  const tick = async () => {
+    if (busy) return;
     if (Date.now() > state.pollDeadline) {
       stopPolling();
-      const note = $('loginNote');
-      if (note) note.textContent = 'Ссылка устарела — попробуй снова';
+      expireNote();
       return;
     }
+    busy = true;
     try {
       const r = await api('api/auth/poll?code=' + encodeURIComponent(code));
-      if (r && r.user) { stopPolling(); enter(r.user); }
+      if (r && r.user) {
+        stopPolling();
+        enter(r.user);
+      }
     } catch (err) {
       if (err.status === 404) {
         stopPolling();
-        const note = $('loginNote');
-        if (note) note.textContent = 'Ссылка устарела — попробуй снова';
+        expireNote();
       }
+    } finally {
+      busy = false;
     }
-  }, 2500);
+  };
+  state.pollTimer = setInterval(tick, 1000);
+  tick();
 }
 
 async function startLogin() {
@@ -612,12 +638,20 @@ async function startLogin() {
     const r = await api('api/auth/start', { method: 'POST', body: {} });
     if (!r || !r.url) { toast('Вход временно недоступен'); return; }
     const note = $('loginNote');
-    if (note) note.textContent = 'Открой бота в Telegram и вернись сюда — вход произойдёт сам';
-    pollLogin(r.code, r.expires_in);
-    const win = window.open(r.url, '_blank', 'noopener');
-    if (!win && note) {
-      note.innerHTML = 'Открой бота: <a href="' + escAttr(r.url) + '" target="_blank" rel="noopener">открыть Telegram</a>';
+    if (note) {
+      note.innerHTML = 'Открой бота в Telegram и вернись сюда — вход произойдёт сам. ' +
+        '<a href="' + escAttr(r.url) + '" target="_blank" rel="noopener">Открыть Telegram</a>';
     }
+    pollLogin(r.code, r.expires_in);
+    try {
+      if (tg && typeof tg.openTelegramLink === 'function') {
+        tg.openTelegramLink(r.url);
+        return;
+      }
+    } catch {}
+    try {
+      window.open(r.url, '_blank', 'noopener');
+    } catch {}
   } catch (err) {
     toast(err.message || 'Не удалось начать вход');
   }
@@ -632,10 +666,6 @@ async function loadConfig() {
 }
 
 function applyConfig() {
-  const bot = String(state.config.bot_username || 'mp3ier_bot').replace(/^@/, '');
-  const label = '@' + bot;
-  if ($('botLabel')) $('botLabel').textContent = label;
-  if ($('botLabel2')) $('botLabel2').textContent = label;
   renderWaveCard();
 }
 
@@ -644,7 +674,6 @@ function renderAll() {
   renderHome();
   renderLibrary();
   renderProfile();
-  renderSettingsProfile();
   syncSettingsUI();
   updateMini();
   updatePlayer();
@@ -936,12 +965,35 @@ async function performSearch(query, { remember = true } = {}) {
   const results = $('searchResults');
   const start = $('searchStart');
   const empty = $('searchEmpty');
+  if (state.searchController) {
+    try { state.searchController.abort(); } catch {}
+    state.searchController = null;
+  }
+  const cacheKey = q.toLocaleLowerCase('ru');
+  const cached = searchClientCache.get(cacheKey);
+  if (cached && Date.now() - cached.ts < SEARCH_CACHE_TTL) {
+    if (start) start.hidden = true;
+    if (empty) empty.hidden = true;
+    const list = registerList(cached.list.slice());
+    state.lists.search = list;
+    state.searchMeta = cached.meta;
+    state.searchMisspell = cached.misspell;
+    state.searchLimit = 60;
+    if (list.length) {
+      renderSearchResults();
+      if (remember) addRecentSearch(q);
+    } else {
+      if (results) { results.hidden = true; results.innerHTML = ''; }
+      if (empty) empty.hidden = false;
+      mountDucks($('search'));
+    }
+    syncPlayingRows();
+    pauseScreenLottie();
+    return;
+  }
   if (start) start.hidden = true;
   if (empty) empty.hidden = true;
   if (results) { results.hidden = false; renderSkeleton(results, 5); }
-  if (state.searchController) {
-    try { state.searchController.abort(); } catch {}
-  }
   const controller = new AbortController();
   state.searchController = controller;
   try {
@@ -952,6 +1004,13 @@ async function performSearch(query, { remember = true } = {}) {
     state.searchMeta = r && typeof r === 'object' && r.meta && typeof r.meta === 'object' ? r.meta : null;
     state.searchMisspell = r && typeof r === 'object' && typeof r.misspell === 'string' ? r.misspell : '';
     state.searchLimit = 60;
+    searchClientCache.set(cacheKey, {
+      ts: Date.now(),
+      list: list.slice(),
+      meta: state.searchMeta,
+      misspell: state.searchMisspell,
+    });
+    if (searchClientCache.size > 24) searchClientCache.delete(searchClientCache.keys().next().value);
     if (list.length) {
       renderSearchResults();
       if (remember) addRecentSearch(q);
@@ -992,6 +1051,17 @@ async function playWave(silent = false) {
   const button = $('waveBtn');
   if (button?.disabled) return;
   if (!silent) haptic();
+  const cachedList = waveClientCache.list;
+  if (cachedList.length && Date.now() - waveClientCache.ts < WAVE_CACHE_TTL) {
+    const list = registerList(cachedList.slice());
+    let idx = list.findIndex((t) => state.current && String(t.id) === String(state.current.id));
+    idx = idx >= 0 ? (idx + 1) % list.length : 0;
+    state.lists.wave = list;
+    renderWaveCard();
+    playTrack(list[idx], 'wave', list, idx);
+    if (!silent) toast('Волна включена');
+    return;
+  }
   if (button) { button.disabled = true; button.classList.add('loading'); }
   try {
     if (!silent) toast('Подбираю музыку…');
@@ -1003,6 +1073,8 @@ async function playWave(silent = false) {
       if (!silent) toast(r && r.available === false ? 'Нужно немного послушать музыку для подбора' : 'Не удалось подобрать треки — попробуй позже');
       return;
     }
+    waveClientCache.ts = Date.now();
+    waveClientCache.list = list.slice();
     state.lists.wave = list;
     renderWaveCard();
     playTrack(list[0], 'wave', list, 0);
@@ -1138,7 +1210,6 @@ function renderProfile() {
   }
   renderProfilePlaylists();
   renderLeaderboard();
-  renderSettingsProfile();
   updateAvatars();
 }
 
@@ -1177,21 +1248,18 @@ function renderLeaderboard() {
   }).join('');
 }
 
-function renderSettingsProfile() {
-  const me = state.me;
-  if (!me) return;
-  if ($('setName')) $('setName').textContent = me.name || 'Гость';
-  if ($('setSub')) $('setSub').textContent = me.username ? '@' + me.username : 'Telegram-аккаунт';
-  applyAvatar($('setAvatar'), me.avatar, me.name);
-}
-
 function applySettings() {
-  const theme = state.settings.theme === 'dark' ? 'dark' : 'light';
+  const s = state.settings;
+  const theme = s.theme === 'dark' ? 'dark' : 'light';
   const themeColor = THEME_COLORS[theme];
-  document.documentElement.dataset.theme = theme;
-  document.documentElement.style.colorScheme = theme;
-  document.body.classList.toggle('no-anim', !state.settings.anim);
-  document.body.classList.toggle('no-progress', !state.settings.progress);
+  const root = document.documentElement;
+  root.dataset.theme = theme;
+  root.dataset.accent = pickOption(s.accent, ACCENTS, 'ink');
+  root.dataset.font = pickOption(s.font, FONT_SIZES, 'md');
+  root.dataset.radius = pickOption(s.radius, RADII, 'md');
+  root.style.colorScheme = theme;
+  document.body.classList.toggle('no-anim', !s.anim);
+  document.body.classList.toggle('no-progress', !s.progress);
   const meta = qs('meta[name="theme-color"]');
   if (meta) meta.setAttribute('content', themeColor);
   const tg = window.Telegram?.WebApp;
@@ -1199,18 +1267,19 @@ function applySettings() {
     tg?.setHeaderColor?.(themeColor);
     tg?.setBackgroundColor?.(themeColor);
   } catch {}
-  crystalWake();
+  heroWake();
   syncSettingsUI();
   pauseScreenLottie();
 }
 
 function syncSettingsUI() {
+  const s = state.settings;
   const map = {
-    theme: state.settings.theme === 'light',
-    anim: state.settings.anim,
-    progress: state.settings.progress,
-    autonext: state.settings.autonext,
-    shuffle: state.settings.shuffle,
+    anim: s.anim,
+    progress: s.progress,
+    autonext: s.autonext,
+    prefetch: s.prefetch,
+    shuffle: s.shuffle,
     repeat: repeatMode !== 'off',
   };
   qsa('[data-setting]').forEach((b) => {
@@ -1218,7 +1287,28 @@ function syncSettingsUI() {
     b.classList.toggle('on', on);
     b.setAttribute('aria-checked', on ? 'true' : 'false');
   });
-  $('playerShuffle')?.classList.toggle('on', state.settings.shuffle);
+  qsa('[data-theme-choice]').forEach((b) => {
+    const on = b.dataset.themeChoice === s.theme;
+    b.classList.toggle('on', on);
+    b.setAttribute('aria-pressed', on ? 'true' : 'false');
+  });
+  qsa('[data-choice]').forEach((b) => {
+    const group = b.dataset.choice;
+    const current = group === 'accent' ? s.accent
+      : group === 'font' ? s.font
+      : group === 'radius' ? s.radius
+      : group === 'heroSpin' ? s.heroSpin : '';
+    const on = b.dataset.value === current;
+    b.classList.toggle('on', on);
+    b.setAttribute('aria-pressed', on ? 'true' : 'false');
+  });
+  const fontMeta = $('fontMeta');
+  if (fontMeta) fontMeta.textContent = s.font === 'sm' ? 'Компактный' : s.font === 'lg' ? 'Крупный' : 'Обычный';
+  const radiusMeta = $('radiusMeta');
+  if (radiusMeta) radiusMeta.textContent = s.radius === 'sm' ? 'Меньше' : s.radius === 'lg' ? 'Больше' : 'Стандарт';
+  const spinMeta = $('spinMeta');
+  if (spinMeta) spinMeta.textContent = s.heroSpin === 'slow' ? 'Медленно' : s.heroSpin === 'fast' ? 'Быстро' : 'Обычно';
+  $('playerShuffle')?.classList.toggle('on', s.shuffle);
   const repeatBtn = $('playerRepeat');
   if (repeatBtn) {
     repeatBtn.classList.toggle('on', repeatMode !== 'off');
@@ -1241,16 +1331,10 @@ function syncSettingsUI() {
 function toggleSetting(key) {
   const s = state.settings;
   if (key === 'repeat') {
-    repeatMode = repeatMode === 'off' ? 'all' : 'off';
-    saveRepeatMode();
-    haptic();
-    applySettings();
+    cycleRepeatMode();
     return;
   }
-  if (key === 'theme') {
-    s.theme = s.theme === 'light' ? 'dark' : 'light';
-    LS.set('theme', s.theme);
-  } else if (key in s) {
+  if (key in s && typeof s[key] === 'boolean') {
     s[key] = !s[key];
     LS.set(key, s[key] ? '1' : '0');
   } else {
@@ -1261,15 +1345,44 @@ function toggleSetting(key) {
   if (key === 'shuffle') updatePlayer();
 }
 
+function setChoice(group, value) {
+  const s = state.settings;
+  if (group === 'theme') {
+    if (value !== 'light' && value !== 'dark') return;
+    s.theme = value;
+    LS.set('theme', value);
+  } else if (group === 'accent') {
+    if (!ACCENTS.includes(value)) return;
+    s.accent = value;
+    LS.set('accent', value);
+  } else if (group === 'font') {
+    if (!FONT_SIZES.includes(value)) return;
+    s.font = value;
+    LS.set('font', value);
+  } else if (group === 'radius') {
+    if (!RADII.includes(value)) return;
+    s.radius = value;
+    LS.set('radius', value);
+  } else if (group === 'heroSpin') {
+    if (!HERO_SPINS.includes(value)) return;
+    s.heroSpin = value;
+    LS.set('hero-spin', value);
+  } else {
+    return;
+  }
+  haptic();
+  applySettings();
+}
+
 function openSettings() {
   haptic();
   state.settingsOpen = true;
   const el = $('settings');
   if (!el) return;
-  renderSettingsProfile();
   el.classList.add('on');
   el.setAttribute('aria-hidden', 'false');
   setSettingsTab(state.settingsTab, false);
+  syncSettingsUI();
   qsa('[data-icon-lottie]:not(.settings-icon)', el).forEach((icon) => playIconAnimation(icon, true));
   updateBodyLock();
   updateBackButton();
@@ -1349,7 +1462,7 @@ function updatePlayer() {
 }
 
 function updatePlayButtons() {
-  const paused = audio.paused;
+  const paused = !audio || audio.paused;
   const icon = paused ? '#i-play' : '#i-pause';
   setIcon($('miniPlay'), icon);
   setIcon($('playerPlay'), icon);
@@ -1359,8 +1472,8 @@ function updatePlayButtons() {
 
 function updateProgress() {
   const fallback = state.duration || trackSeconds(state.current);
-  const duration = Number.isFinite(audio.duration) && audio.duration > 0 ? audio.duration : fallback;
-  const current = Math.min(Number(audio.currentTime) || 0, duration || 0);
+  const duration = audio && Number.isFinite(audio.duration) && audio.duration > 0 ? audio.duration : fallback;
+  const current = audio ? Math.min(Number(audio.currentTime) || 0, duration || 0) : 0;
   const progress = duration ? current / duration : 0;
   const mini = $('miniProgress');
   if (mini) mini.style.transform = 'scaleX(' + progress.toFixed(4) + ')';
@@ -1376,7 +1489,7 @@ function updateProgress() {
 function startProgress() {
   if (state.progressRaf) return;
   const tick = () => {
-    if (audio.paused) { state.progressRaf = 0; return; }
+    if (!audio || audio.paused) { state.progressRaf = 0; return; }
     updateProgress();
     state.progressRaf = requestAnimationFrame(tick);
   };
@@ -1398,26 +1511,138 @@ function addHistory(track) {
   state.lists.recent = registerList(state.me.history);
 }
 
+function trackAudioId(track) {
+  return String(track && track.id != null ? track.id : '');
+}
+
+function bindAudioElement(el) {
+  el.addEventListener('play', () => {
+    if (el !== audio) return;
+    state.listenedSince = Date.now();
+    updatePlayButtons();
+    startProgress();
+    document.body.classList.remove('audio-paused');
+  });
+  el.addEventListener('pause', () => {
+    if (el !== audio) return;
+    updatePlayButtons();
+    stopProgress();
+    document.body.classList.add('audio-paused');
+    flushListen();
+  });
+  el.addEventListener('timeupdate', () => {
+    if (el !== audio) return;
+    if (!state.progressRaf) updateProgress();
+  });
+  el.addEventListener('loadedmetadata', () => {
+    if (el !== audio) return;
+    if (Number.isFinite(el.duration) && el.duration > 0) state.duration = el.duration;
+    updateProgress();
+  });
+  el.addEventListener('ended', () => {
+    if (el !== audio) return;
+    flushListen();
+    if (repeatMode === 'one') {
+      try {
+        el.currentTime = 0;
+        const promise = el.play();
+        if (promise && promise.catch) promise.catch(() => {});
+      } catch {}
+      return;
+    }
+    if (state.settings.autonext || repeatMode === 'all') nextTrack(true);
+  });
+  el.addEventListener('error', () => {
+    if (el !== audio) return;
+    if (state.current) toast('Не удалось воспроизвести трек');
+  });
+}
+
+function evictAudioCache() {
+  for (const [id, entry] of audioCache) {
+    if (audioCache.size < AUDIO_CACHE_MAX) break;
+    if (entry.el === audio) continue;
+    try {
+      entry.el.pause();
+      entry.el.removeAttribute('src');
+      entry.el.load();
+    } catch {}
+    audioCache.delete(id);
+  }
+}
+
+function getAudioEntry(track) {
+  const id = trackAudioId(track);
+  if (!id) return null;
+  let entry = audioCache.get(id);
+  if (!entry) {
+    while (audioCache.size >= AUDIO_CACHE_MAX) {
+      const before = audioCache.size;
+      evictAudioCache();
+      if (audioCache.size >= before) break;
+    }
+    const el = new Audio();
+    el.preload = 'auto';
+    el.src = 'api/stream/' + encodeURIComponent(id);
+    bindAudioElement(el);
+    entry = { id, track, el, lastUsed: Date.now() };
+    audioCache.set(id, entry);
+  } else {
+    audioCache.delete(id);
+    audioCache.set(id, entry);
+  }
+  entry.track = track;
+  entry.lastUsed = Date.now();
+  return entry;
+}
+
+function prefetchAround() {
+  if (!state.settings.prefetch || !state.queue.length) return;
+  const nextIndex = state.index + 1;
+  if (nextIndex <= 0 || nextIndex >= state.queue.length) return;
+  if (repeatMode === 'one') return;
+  const nextTrack = state.queue[nextIndex];
+  const id = trackAudioId(nextTrack);
+  if (id && !audioCache.has(id)) getAudioEntry(nextTrack);
+}
+
 function playTrack(track, listKey = '', list = null, index = 0) {
   if (!track) return;
   flushListen();
   track = registerTrack(track);
+  const id = trackAudioId(track);
+  if (!id) return;
+  const entry = getAudioEntry(track);
+  if (!entry) return;
+  const nextAudio = entry.el;
+  const previousAudio = audio;
+  audio = nextAudio;
+  if (previousAudio && previousAudio !== nextAudio) {
+    try { previousAudio.pause(); } catch {}
+  }
   state.current = track;
   state.queue = registerList(list && list.length ? list.slice() : [track]);
   state.queueName = listKey || '';
   state.index = index >= 0 ? index : 0;
-  if (state.index < 0) state.index = 0;
   state.duration = trackSeconds(track);
-  audio.loop = repeatMode === 'one';
-  audio.src = 'api/stream/' + encodeURIComponent(track.id);
-  const promise = audio.play();
-  if (promise && promise.catch) promise.catch(() => toast('Не удалось включить трек'));
+  nextAudio.loop = false;
+  try { nextAudio.currentTime = 0; } catch {}
+  const promise = nextAudio.play();
+  if (promise && promise.catch) {
+    promise.catch((err) => {
+      if (err && err.name === 'AbortError') return;
+      if (nextAudio === audio && state.current && trackAudioId(state.current) === id) {
+        toast('Не удалось включить трек');
+      }
+    });
+  }
   addHistory(track);
   updateMini();
   updatePlayer();
   syncPlayingRows();
   renderQueue();
   updateProgress();
+  prefetchAround();
 }
 
 function playIndex(index) {
@@ -1432,9 +1657,15 @@ function togglePlay() {
     else playWave();
     return;
   }
+  if (!audio) {
+    playTrack(state.current, state.queueName, state.queue, Math.max(0, state.index));
+    return;
+  }
   if (audio.paused) {
     const promise = audio.play();
-    if (promise && promise.catch) promise.catch(() => toast('Не удалось включить'));
+    if (promise && promise.catch) promise.catch((err) => {
+      if (!err || err.name !== 'AbortError') toast('Не удалось включить');
+    });
   } else {
     audio.pause();
   }
@@ -1456,7 +1687,7 @@ function nextTrack(auto = false) {
 
 function prevTrack() {
   if (!state.current) return;
-  if (audio.currentTime > 3) { audio.currentTime = 0; return; }
+  if (audio && audio.currentTime > 3) { audio.currentTime = 0; return; }
   if (state.settings.shuffle && state.queue.length > 1) {
     let i = state.index;
     while (i === state.index) i = Math.floor(Math.random() * state.queue.length);
@@ -1465,7 +1696,7 @@ function prevTrack() {
   }
   if (state.index > 0) { playIndex(state.index - 1); return; }
   if (repeatMode === 'all') { playIndex(state.queue.length - 1); return; }
-  audio.currentTime = 0;
+  if (audio) audio.currentTime = 0;
 }
 
 function renderQueue() {
@@ -1501,42 +1732,6 @@ function flushListen() {
   state.listenedSince = 0;
   if (seconds >= 5) pingListen(Math.min(120, seconds));
 }
-
-audio.addEventListener('play', () => {
-  state.listenedSince = Date.now();
-  updatePlayButtons();
-  startProgress();
-  document.body.classList.remove('audio-paused');
-});
-
-audio.addEventListener('pause', () => {
-  updatePlayButtons();
-  stopProgress();
-  document.body.classList.add('audio-paused');
-  flushListen();
-});
-
-audio.addEventListener('timeupdate', () => {
-  if (!state.progressRaf) updateProgress();
-});
-
-audio.addEventListener('loadedmetadata', () => {
-  if (Number.isFinite(audio.duration) && audio.duration > 0) state.duration = audio.duration;
-  updateProgress();
-});
-
-audio.addEventListener('ended', () => {
-  flushListen();
-  if (repeatMode === 'one') {
-    try { audio.currentTime = 0; audio.play(); } catch {}
-    return;
-  }
-  if (state.settings.autonext) nextTrack(true);
-});
-
-audio.addEventListener('error', () => {
-  if (state.current) toast('Не удалось воспроизвести трек');
-});
 
 function updateLikeUI(id) {
   const liked = isLiked({ id });
@@ -1715,9 +1910,16 @@ async function addToPlaylist(playlistId, track) {
 }
 
 async function createPlaylist(name) {
+  if (state.playlistBusy) return;
   const title = String(name || '').trim();
   if (!title) { toast('Введи название плейлиста'); return; }
   const track = state.sheetTrack;
+  state.playlistBusy = true;
+  const form = $('plForm');
+  const input = $('newPlInput');
+  const submit = form?.querySelector('button[type="submit"]');
+  if (submit) { submit.disabled = true; submit.classList.add('loading'); }
+  if (input) input.disabled = true;
   try {
     const playlist = await api('api/playlists', { method: 'POST', body: { name: title } });
     if (!playlist || !playlist.id) throw new Error('Не удалось создать плейлист');
@@ -1734,6 +1936,10 @@ async function createPlaylist(name) {
     toast(track ? 'Добавлено в «' + playlist.name + '»' : 'Плейлист создан');
   } catch (err) {
     toast(err.message || 'Не удалось создать плейлист');
+  } finally {
+    state.playlistBusy = false;
+    if (submit) { submit.disabled = false; submit.classList.remove('loading'); }
+    if (input) input.disabled = false;
   }
 }
 
@@ -1826,17 +2032,32 @@ async function shareTrack(track) {
   if (!track) { toast('Сначала включи трек'); return; }
   haptic();
   toast('Готовлю трек…');
+  const directShare = async () => {
+    const fallback = await api('api/share', { method: 'POST', body: { id: track.id, direct: true }, timeoutMs: 5 * 60 * 1000 });
+    handleShareResult(fallback);
+  };
   try {
-    const r = await api('api/share', { method: 'POST', body: { id: track.id } });
+    const r = await api('api/share', { method: 'POST', body: { id: track.id }, timeoutMs: 5 * 60 * 1000 });
     if (r && r.mode === 'share' && r.share_id) {
       const tg = window.Telegram?.WebApp;
-      if (tg && typeof tg.shareMessage === 'function') {
-        tg.shareMessage(r.share_id, (ok) => toast(ok ? 'Отправлено' : 'Отменено'));
-        closeSheet();
-      } else {
-        const fallback = await api('api/share', { method: 'POST', body: { id: track.id, direct: true } });
-        handleShareResult(fallback);
+      let supported = false;
+      try {
+        supported = !!(tg && typeof tg.shareMessage === 'function'
+          && (typeof tg.isVersionAtLeast !== 'function' || tg.isVersionAtLeast('8.0')));
+      } catch {}
+      if (supported) {
+        try {
+          tg.shareMessage(r.share_id, (ok) => {
+            if (ok) toast('Отправлено');
+            else toast('Отправка отменена');
+            closeSheet();
+          });
+          return;
+        } catch (err) {
+          console.warn('shareMessage failed, using direct share', err);
+        }
       }
+      await directShare();
       return;
     }
     handleShareResult(r);
@@ -1887,8 +2108,16 @@ async function checkHealth() {
     const ok = !!(r && r.ok);
     if (val) val.textContent = ok ? 'OK' : 'Сбой';
     if (label) {
-      const providers = Array.isArray(r && r.providers) ? r.providers.join(', ') : '';
-      label.textContent = ok ? (providers || 'Источники доступны') : 'Источники недоступны';
+      const names = {
+        yandex: 'Yandex Music', vk: 'VK', audius: 'Audius',
+        archive: 'Internet Archive', musicbrainz: 'MusicBrainz',
+        lastfm: 'Last.fm', discogs: 'Discogs', youtube: 'YouTube',
+      };
+      const list = Array.isArray(r && r.providers) ? r.providers : [];
+      const active = ['yandex', 'vk', 'audius', 'archive', 'musicbrainz']
+        .filter((key) => list.includes(key))
+        .map((key) => names[key] || key);
+      label.textContent = ok ? (active.join(', ') || 'Источники доступны') : 'Источники недоступны';
     }
     toast(ok ? 'Источники в порядке' : 'Источники недоступны');
   } catch (err) {
@@ -1909,9 +2138,20 @@ function clearCache() {
     Object.keys(localStorage).filter((k) => k.startsWith('mp3ier_')).forEach((k) => localStorage.removeItem(k));
   } catch {}
   state.recentSearches = [];
+  searchClientCache.clear();
+  waveClientCache.ts = 0;
+  waveClientCache.list = [];
+  audioCache.forEach((entry) => {
+    if (entry.el === audio) return;
+    try { entry.el.pause(); entry.el.removeAttribute('src'); entry.el.load(); } catch {}
+    audioCache.delete(entry.id);
+  });
   repeatMode = 'off';
   saveRepeatMode();
-  Object.assign(state.settings, { theme: 'light', anim: true, progress: true, autonext: true, shuffle: false, repeat: false });
+  Object.assign(state.settings, {
+    theme: 'light', accent: 'ink', font: 'md', radius: 'md', heroSpin: 'normal',
+    anim: true, progress: true, autonext: true, prefetch: true, shuffle: false, repeat: false,
+  });
   applySettings();
   renderSearchChips();
   updateMini();
@@ -1922,14 +2162,18 @@ async function doLogout() {
   haptic();
   stopPolling();
   try { await api('api/auth/logout', { method: 'POST', body: {} }); } catch {}
-  try { audio.pause(); } catch {}
+  try { audio?.pause(); } catch {}
+  audioCache.forEach((entry) => {
+    try { entry.el.pause(); entry.el.removeAttribute('src'); entry.el.load(); } catch {}
+  });
+  audioCache.clear();
   location.reload();
 }
 
 function openAbout() {
   haptic();
   openSheet('О MP3ier',
-    '<div class="about-card"><img src="assets/mp3ier-mark.svg?v=22" alt="" width="72" height="72"><b>MP3ier</b><span>Версия 8 · музыка из открытых источников</span></div>' +
+    '<div class="about-card"><img src="assets/bot-logo.png" alt="" width="72" height="72"><b>MP3ier</b><span>Версия 9 · музыка из открытых источников</span></div>' +
     '<div class="empty-state"><div class="duck" data-duck="vote"></div><h3>Спасибо, что слушаешь</h3><p>Музыка из VK и других источников. Собирай плейлисты и делись треками.</p></div>'
   );
   mountDucks($('sheetBody'));
@@ -1963,7 +2207,7 @@ function setView(id) {
   }
   window.scrollTo({ top: 0, behavior: state.settings.anim ? 'smooth' : 'auto' });
   updateTopScrolled();
-  if (id === 'home') crystalWake();
+  if (id === 'home') heroWake();
   pauseScreenLottie();
   updateBackButton();
 }
@@ -2122,10 +2366,11 @@ function onSearchInput(event) {
   if ($('searchClear')) $('searchClear').hidden = !value;
   clearTimeout(state.searchTimer);
   if (!value) { resetSearch(); return; }
-  state.searchTimer = setTimeout(() => performSearch(value), 240);
+  state.searchTimer = setTimeout(() => performSearch(value), 110);
 }
 
 function onSeek(event) {
+  if (!audio) return;
   const duration = Number.isFinite(audio.duration) && audio.duration > 0 ? audio.duration : state.duration;
   if (!duration) return;
   audio.currentTime = (Number(event.target.value) / 1000) * duration;
@@ -2200,6 +2445,12 @@ document.addEventListener('click', (event) => {
     setView(go.dataset.go);
     return;
   }
+
+  const themeChoice = event.target.closest('[data-theme-choice]');
+  if (themeChoice) { setChoice('theme', themeChoice.dataset.themeChoice); return; }
+
+  const choice = event.target.closest('[data-choice]');
+  if (choice) { setChoice(choice.dataset.choice, choice.dataset.value); return; }
 
   const setting = event.target.closest('[data-setting]');
   if (setting) { toggleSetting(setting.dataset.setting); return; }
@@ -2352,10 +2603,10 @@ $('settingsBack')?.addEventListener('click', closeSettings);
 document.addEventListener('visibilitychange', () => {
   if (document.hidden) {
     flushListen();
-    crystalCtl?.pause?.();
+    hero3dCtl?.pause?.();
   } else {
     pauseScreenLottie();
-    crystalWake();
+    heroWake();
   }
 });
 
@@ -2364,91 +2615,42 @@ window.addEventListener('scroll', updateTopScrolled, { passive: true });
 window.addEventListener('resize', updateTopScrolled, { passive: true });
 
 setInterval(() => {
-  if (!audio.paused && state.current) {
+  if (audio && !audio.paused && state.current) {
     pingListen(15);
     state.listenedSince = Date.now();
   }
 }, 15000);
 
-function renderCrystalMesh(rotationX = 0, rotationY = 0) {
-  const canvas = $('heroCrystalMesh');
-  if (!canvas) return;
-  const ctx = canvas.getContext('2d');
-  if (!ctx) return;
-  const size = canvas.width;
-  const center = size / 2;
-  const dark = document.documentElement.dataset.theme !== 'light';
-  const vertices = [[0, 1.28, 0], [0, -1.28, 0]];
-  for (let i = 0; i < 8; i++) {
-    const a = (Math.PI * 2 * i / 8) + Math.PI / 8;
-    vertices.push([Math.cos(a) * 0.94, Math.sin(i * 2.399) * 0.10, Math.sin(a) * 0.94]);
-  }
-  const faces = [];
-  for (let i = 0; i < 8; i++) {
-    const a = 2 + i, b = 2 + ((i + 1) % 8);
-    faces.push([0, a, b], [1, b, a]);
-  }
-  const sx = Math.sin(rotationX), cx = Math.cos(rotationX);
-  const sy = Math.sin(rotationY), cy = Math.cos(rotationY);
-  const projected = vertices.map(([x, y, z]) => {
-    const y1 = y * cx - z * sx;
-    const z1 = y * sx + z * cx;
-    const x2 = x * cy + z1 * sy;
-    const z2 = -x * sy + z1 * cy;
-    const perspective = 3.35 / (3.7 - z2);
-    return { x: center + x2 * perspective * 74, y: center - y1 * perspective * 74, z: z2 };
-  });
-  const rendered = faces.map((face) => {
-    const [a, b, c] = face.map((n) => projected[n]);
-    const ux = b.x - a.x, uy = b.y - a.y, uz = b.z - a.z;
-    const vx = c.x - a.x, vy = c.y - a.y, vz = c.z - a.z;
-    let nx = uy * vz - uz * vy, ny = uz * vx - ux * vz, nz = ux * vy - uy * vx;
-    const length = Math.hypot(nx, ny, nz) || 1;
-    nx /= length; ny /= length; nz /= length;
-    const light = Math.max(0, nx * -0.35 + ny * 0.55 + nz * 0.76);
-    return { points: [a, b, c], depth: (a.z + b.z + c.z) / 3, light };
-  }).sort((a, b) => a.depth - b.depth);
-  ctx.clearRect(0, 0, size, size);
-  ctx.save();
-  ctx.lineJoin = 'round';
-  for (const face of rendered) {
-    const [a, b, c] = face.points;
-    const tone = Math.round(150 + face.light * 84);
-    const gradient = ctx.createLinearGradient(a.x, a.y, c.x, c.y);
-    if (dark) {
-      gradient.addColorStop(0, 'rgba(248,250,253,' + (0.58 + face.light * 0.34) + ')');
-      gradient.addColorStop(0.5, 'rgba(' + tone + ',' + (tone + 5) + ',' + (tone + 14) + ',0.9)');
-      gradient.addColorStop(1, 'rgba(38,44,54,0.94)');
-    } else {
-      gradient.addColorStop(0, 'rgba(255,255,255,0.98)');
-      gradient.addColorStop(0.55, 'rgba(' + (tone - 20) + ',' + (tone - 14) + ',' + (tone - 4) + ',0.95)');
-      gradient.addColorStop(1, 'rgba(74,82,94,0.9)');
-    }
-    ctx.beginPath();
-    ctx.moveTo(a.x, a.y); ctx.lineTo(b.x, b.y); ctx.lineTo(c.x, c.y); ctx.closePath();
-    ctx.fillStyle = gradient;
-    ctx.fill();
-    ctx.strokeStyle = dark ? 'rgba(246,249,255,0.68)' : 'rgba(255,255,255,0.94)';
-    ctx.lineWidth = 1.35;
-    ctx.stroke();
-  }
-  ctx.restore();
+let hero3dCtl = null;
+
+function heroWake() {
+  if (hero3dCtl) hero3dCtl.wake();
 }
 
-let crystalCtl = null;
-
-function crystalWake() {
-  if (crystalCtl) crystalCtl.wake();
-  else renderCrystalMesh();
-}
-
-function setupCrystalControl() {
-  const wrap = qs('.crystal-wrap');
+function setupHero3d() {
+  const wrap = qs('.bot3d-wrap');
   if (!wrap) return;
-  if (wrap.dataset.dragReady === '1') { crystalCtl?.wake?.(); return; }
+  if (wrap.dataset.dragReady === '1') { hero3dCtl?.wake?.(); return; }
+  const coin = $('heroBotCoin') || qs('.bot3d-coin', wrap);
+  if (!coin) return;
   wrap.dataset.dragReady = '1';
-  let x = -0.12, y = 0, vx = 0, vy = 0, active = false, raf = 0, lastX = 0, lastY = 0, lastTime = 0;
-  const render = () => renderCrystalMesh(x, y);
+  const BASE_TILT = -0.16;
+  let rotX = BASE_TILT;
+  let rotY = -0.38;
+  let vx = 0;
+  let vy = 0;
+  let active = false;
+  let raf = 0;
+  let lastX = 0;
+  let lastY = 0;
+  let lastTime = 0;
+  const spinSpeeds = { slow: 0.00038, normal: 0.00072, fast: 0.00125 };
+  const spinSpeed = () => spinSpeeds[state.settings.heroSpin] || spinSpeeds.normal;
+  const apply = () => {
+    const rx = (rotX * 180 / Math.PI).toFixed(2);
+    const ry = (rotY * 180 / Math.PI).toFixed(2);
+    coin.style.transform = 'rotateY(' + ry + 'deg) rotateX(' + rx + 'deg)';
+  };
   const canAnimate = () => state.settings.anim && !REDUCED && !document.hidden;
   const isVisible = () => {
     if (!document.contains(wrap)) return false;
@@ -2465,48 +2667,56 @@ function setupCrystalControl() {
     if (active || !isVisible()) { lastTime = 0; return; }
     const dt = lastTime ? Math.min(64, Math.max(1, ts - lastTime)) : 16;
     lastTime = ts;
-    let spinning = false;
-    if (Math.abs(vx) + Math.abs(vy) > 0.00015) {
-      x += vx * dt / 16;
-      y += vy * dt / 16;
-      vx *= 0.94;
-      vy *= 0.94;
-      spinning = true;
+    let moving = false;
+    if (Math.abs(vx) + Math.abs(vy) > 0.0001) {
+      rotX = Math.max(-1.15, Math.min(1.15, rotX + vx * dt / 16));
+      rotY += vy * dt / 16;
+      vx *= 0.9;
+      vy *= 0.9;
+      moving = true;
     } else {
       vx = 0;
       vy = 0;
-      if (canAnimate()) {
-        y += dt * 0.00018;
-        spinning = true;
-      }
     }
-    render();
-    if (spinning && isVisible()) raf = requestAnimationFrame(frame);
+    // Автовращение запускается сразу после отпускания, не дожидаясь затухания инерции.
+    if (canAnimate()) {
+      rotY += spinSpeed() * dt;
+      moving = true;
+    }
+    apply();
+    if (moving && isVisible()) raf = requestAnimationFrame(frame);
     else lastTime = 0;
   };
   const schedule = () => {
     if (active || raf || !isVisible()) return;
-    if (!canAnimate() && Math.abs(vx) + Math.abs(vy) <= 0.00015) return;
+    if (!canAnimate() && Math.abs(vx) + Math.abs(vy) <= 0.0001) return;
     lastTime = 0;
     raf = requestAnimationFrame(frame);
   };
+  wrap.addEventListener('dragstart', (event) => event.preventDefault());
   wrap.addEventListener('pointerdown', (event) => {
+    if (event.pointerType === 'mouse' && event.button !== 0) return;
     active = true;
     stop();
-    vx = 0; vy = 0;
-    lastX = event.clientX; lastY = event.clientY;
+    vx = 0;
+    vy = 0;
+    lastX = event.clientX;
+    lastY = event.clientY;
     wrap.classList.add('dragging');
     try { wrap.setPointerCapture(event.pointerId); } catch {}
   });
   wrap.addEventListener('pointermove', (event) => {
     if (!active) return;
-    const dx = event.clientX - lastX, dy = event.clientY - lastY;
-    lastX = event.clientX; lastY = event.clientY;
-    y += dx * 0.012;
-    x = Math.max(-1.25, Math.min(1.25, x - dy * 0.012));
-    vx = dx * 0.0007;
-    vy = -dy * 0.0007;
-    render();
+    const dx = event.clientX - lastX;
+    const dy = event.clientY - lastY;
+    lastX = event.clientX;
+    lastY = event.clientY;
+    // Тянешь вниз — логотип наклоняется вниз (отрицательный rotateX).
+    rotY += dx * 0.012;
+    rotX = Math.max(-1.15, Math.min(1.15, rotX - dy * 0.012));
+    vx = -dy * 0.00035;
+    vy = dx * 0.0005;
+    apply();
   });
   const release = () => {
     if (!active) return;
@@ -2517,22 +2727,22 @@ function setupCrystalControl() {
   wrap.addEventListener('pointerup', release);
   wrap.addEventListener('pointercancel', release);
   wrap.addEventListener('lostpointercapture', release);
-  crystalCtl = {
-    render,
+  hero3dCtl = {
+    render: apply,
     wake() {
-      render();
+      apply();
       schedule();
     },
     pause: stop,
   };
-  render();
+  apply();
   schedule();
 }
 
 async function boot() {
   applySettings();
   mountIconLotties(document);
-  setupCrystalControl();
+  setupHero3d();
   initTelegram();
   renderSearchChips();
   loadConfig();

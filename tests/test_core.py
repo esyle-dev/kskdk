@@ -7,6 +7,9 @@ No network access is required: providers and I/O are mocked.
 from __future__ import annotations
 
 import asyncio
+import gzip
+import hashlib
+import hmac
 import json
 import tempfile
 import time
@@ -14,6 +17,7 @@ import types
 import unittest
 from pathlib import Path
 from unittest import mock
+from urllib.parse import urlencode
 
 import bot
 
@@ -563,6 +567,589 @@ class ProviderInitTests(unittest.TestCase):
         self.assertIn("dydki", providers)
         self.assertIs(providers["dydki"].search_enabled, False)
         self.assertEqual(created["yandex"], ("token", ["http://proxy:1"]))
+
+
+class FakeWebRequest:
+    """Лёгкий двойник aiohttp.Request для проверки web-обработчиков."""
+
+    def __init__(self, body=None, query=None, match_info=None, headers=None, cookies=None):
+        self._body = body if body is not None else {}
+        self.query = query or {}
+        self.match_info = match_info or {}
+        self.headers = headers or {}
+        self.cookies = cookies or {}
+        self.url = types.SimpleNamespace(scheme="https")
+        self.scheme = "https"
+        self.host = self.headers.get("Host") or "airis-cm.ru"
+
+    async def json(self):
+        return self._body
+
+
+class SearchSpeedTests(unittest.TestCase):
+    def setUp(self):
+        self._fail_patch = mock.patch.object(bot, "_SEARCH_PROVIDER_FAIL_UNTIL", {})
+        self._fail_patch.start()
+
+    def tearDown(self):
+        self._fail_patch.stop()
+
+    def test_returns_early_after_yandex_grace_when_enough_playable(self):
+        class FastVk:
+            name = "vk"
+            search_enabled = True
+
+            def search(self, query, limit):
+                return [
+                    {
+                        "provider": "vk", "id": f"v{i}", "title": f"Track {i}",
+                        "artist": "Artist", "duration_ms": 200_000, "playable": True,
+                    }
+                    for i in range(30)
+                ]
+
+        class SlowYandex:
+            name = "yandex"
+            search_enabled = True
+
+            def search_detailed(self, query, limit):
+                time.sleep(1.5)
+                return {
+                    "tracks": [{
+                        "provider": "yandex", "id": "y1", "title": "Yandex Track",
+                        "artist": "Artist", "duration_ms": 200_000, "playable": True,
+                    }],
+                    "meta": {"kind": "tracks", "artist": None},
+                }
+
+        with mock.patch.object(bot, "PROVIDERS", {"vk": FastVk(), "yandex": SlowYandex()}), \
+                mock.patch.object(bot, "ORGANISM_SOFT_DEADLINE", 0.1), \
+                mock.patch.object(bot, "ORGANISM_HARD_DEADLINE", 2.0), \
+                mock.patch.object(bot, "YANDEX_EARLY_GRACE", 0.15):
+            started = time.monotonic()
+            result = asyncio.run(bot.search_all_detailed("speed test", 20))
+            elapsed = time.monotonic() - started
+
+        self.assertLess(elapsed, 1.1)
+        self.assertGreaterEqual(len(result["tracks"]), 10)
+        self.assertIn("yandex", result["meta"]["failed"])
+        self.assertIn("yandex", result["meta"]["timed_out"])
+        # Ранний выход не должен отправлять живой Yandex в cooldown.
+        self.assertEqual(bot._provider_cooldown_remaining("yandex"), 0.0)
+
+    def test_failed_provider_enters_cooldown_and_is_skipped(self):
+        calls = {"bad": 0, "good": 0}
+
+        class BadProvider:
+            name = "bad"
+            search_enabled = True
+
+            def search(self, query, limit):
+                calls["bad"] += 1
+                raise RuntimeError("403 forbidden")
+
+        class GoodProvider:
+            name = "good"
+            search_enabled = True
+
+            def search(self, query, limit):
+                calls["good"] += 1
+                return [
+                    {
+                        "provider": "good", "id": f"g{i}", "title": f"Good {i}",
+                        "artist": "Artist", "duration_ms": 180_000, "playable": True,
+                    }
+                    for i in range(12)
+                ]
+
+        with mock.patch.object(bot, "PROVIDERS", {
+            "bad": BadProvider(), "good": GoodProvider(),
+        }), mock.patch.object(bot, "SEARCH_PROVIDER_COOLDOWN", 30.0):
+            first = asyncio.run(bot.search_all_detailed("first", 10))
+            second = asyncio.run(bot.search_all_detailed("second", 10))
+
+        self.assertEqual(calls["bad"], 1)
+        self.assertEqual(calls["good"], 2)
+        self.assertIn("bad", first["meta"]["failed"])
+        self.assertIn("bad", second["meta"]["skipped"])
+        self.assertGreater(bot._provider_cooldown_remaining("bad"), 0.0)
+
+    def test_web_search_background_task_caches_after_client_cancel(self):
+        calls = []
+
+        async def slow_search(query, limit):
+            calls.append((query, limit))
+            await asyncio.sleep(0.2)
+            return {
+                "tracks": [{
+                    "provider": "audius", "id": "a1", "title": "Background Song",
+                    "artist": "Artist", "duration_ms": 120_000, "genre": "rock",
+                    "playable": True,
+                }],
+                "meta": {"kind": "tracks", "artist": None, "complete": True},
+            }
+
+        def fake_ensure(tracks):
+            return [
+                {"id": i + 1, "title": t.get("title"), "artist": t.get("artist"),
+                 "duration_ms": t.get("duration_ms") or 0}
+                for i, t in enumerate(tracks)
+            ]
+
+        async def scenario():
+            request = FakeWebRequest(query={"q": "Background Test"})
+            task = asyncio.create_task(bot.web_search(request))
+            await asyncio.sleep(0.03)
+            task.cancel()
+            with self.assertRaises(asyncio.CancelledError):
+                await task
+            # Обработчик отменён, но фоновый расчёт должен дойти до кэша.
+            await asyncio.sleep(0.32)
+            cached = bot.WEB_SEARCH_CACHE.get("background test")
+            self.assertIsNotNone(cached)
+            self.assertEqual(cached[0]["results"][0]["title"], "Background Song")
+            self.assertEqual(bot._WEB_SEARCH_INFLIGHT, {})
+            again = await bot.web_search(FakeWebRequest(query={"q": "Background Test"}))
+            self.assertEqual(again.status, 200)
+            payload = json.loads(again.body.decode("utf-8"))
+            self.assertEqual(payload["total"], 1)
+
+        with mock.patch.object(bot, "WEB_SEARCH_CACHE", {}), \
+                mock.patch.object(bot, "_WEB_SEARCH_INFLIGHT", {}), \
+                mock.patch.object(bot, "_session_user", return_value={"id": 1}), \
+                mock.patch.object(bot, "_rate_limited", return_value=False), \
+                mock.patch.object(bot, "PROVIDERS", {"audius": object()}), \
+                mock.patch.object(bot, "_search_all_shared_detailed", side_effect=slow_search), \
+                mock.patch.object(bot, "ensure_tracks", side_effect=fake_ensure):
+            asyncio.run(scenario())
+        self.assertEqual(len(calls), 1)
+
+
+class WaveTests(unittest.TestCase):
+    def test_wave_genre_prioritizes_valid_slugs_for_compound_genres(self):
+        client = bot.YandexMusicClient("token", [])
+        seen = []
+        valid = {"genre:hip-hop", "genre:rnb", "genre:electronic"}
+
+        def fake_rotor(station, limit=10):
+            seen.append(station)
+            if station in valid:
+                return [{
+                    "provider": "yandex", "id": station, "title": "Wave",
+                    "artist": "Artist", "duration_ms": 200_000, "playable": True,
+                }]
+            raise bot.ProviderError("bad genre")
+
+        client._rotor = fake_rotor
+
+        self.assertTrue(client.wave_genre("hip-hop/rap", 5))
+        self.assertEqual(seen[0], "genre:hip-hop")
+
+        seen.clear()
+        self.assertTrue(client.wave_genre("r&b", 5))
+        self.assertEqual(seen[0], "genre:rnb")
+
+        seen.clear()
+        self.assertTrue(client.wave_genre("electronic/dance", 5))
+        self.assertEqual(seen[0], "genre:electronic")
+
+
+class ProxyProbeSpeedTests(unittest.TestCase):
+    def test_probe_returns_soon_after_enough_healthy_proxies(self):
+        client = bot.YandexMusicClient(
+            "token", ["http://p1", "http://p2", "http://p3"],
+        )
+
+        def fake_probe(proxy, timeout):
+            if proxy == "http://p1":
+                client._mark_ok(proxy, 0.01)
+                return True
+            time.sleep(0.9)
+            return False
+
+        started = time.monotonic()
+        with mock.patch.object(client, "_probe_one", side_effect=fake_probe):
+            client._probe_proxies()
+        elapsed = time.monotonic() - started
+        self.assertLess(elapsed, 0.75)
+        self.assertTrue(client._state["http://p1"]["ok"])
+
+
+class PlaylistTests(unittest.TestCase):
+    def test_duplicate_playlist_names_are_allowed(self):
+        stored = {"user": None}
+
+        def get_user(uid):
+            return stored["user"]
+
+        def save_user(uid, name, username, avatar, seconds, likes, playlists, history):
+            stored["user"] = {
+                "id": uid, "name": name, "username": username, "avatar": avatar,
+                "seconds": seconds, "likes": list(likes),
+                "playlists": list(playlists), "history": list(history),
+            }
+
+        def request(name):
+            return FakeWebRequest(body={"name": name})
+
+        with mock.patch.object(bot, "_session_user", return_value={
+            "id": 777, "first_name": "Tester", "username": "tester", "photo_url": "",
+        }), mock.patch.object(bot, "_get_mp3ier_user", side_effect=get_user), \
+                mock.patch.object(bot, "_save_mp3ier_user", side_effect=save_user):
+            first = asyncio.run(bot.web_playlists(request("2021")))
+            second = asyncio.run(bot.web_playlists(request("2021")))
+
+        self.assertEqual(first.status, 200)
+        self.assertEqual(second.status, 200)
+        p1 = json.loads(first.body.decode("utf-8"))
+        p2 = json.loads(second.body.decode("utf-8"))
+        self.assertEqual(p1["name"], "2021")
+        self.assertEqual(p2["name"], "2021")
+        self.assertNotEqual(p1["id"], p2["id"])
+        self.assertEqual([p["name"] for p in stored["user"]["playlists"]], ["2021", "2021"])
+
+
+class AuthTests(unittest.TestCase):
+    TOKEN = "123456:FAKE_TEST_TOKEN"
+
+    def _init_data(self, token, user, auth_date):
+        data = {
+            "auth_date": str(auth_date),
+            "query_id": "AAHdF6IQAAAAAN0XohDhrOrc",
+            "user": json.dumps(user, ensure_ascii=False, separators=(",", ":")),
+        }
+        check_string = "\n".join(f"{k}={v}" for k, v in sorted(data.items()))
+        secret = hmac.new(b"WebAppData", token.encode(), hashlib.sha256).digest()
+        data["hash"] = hmac.new(secret, check_string.encode(), hashlib.sha256).hexdigest()
+        return urlencode(data)
+
+    def test_verify_webapp_init_data_valid_and_tampered(self):
+        user = {"id": 7856557891, "first_name": "Egor", "username": "esyle"}
+        raw = self._init_data(self.TOKEN, user, int(time.time()))
+        with mock.patch.object(bot, "BOT_TOKEN", self.TOKEN):
+            verified = bot._verify_webapp_init_data(raw)
+            tampered = bot._verify_webapp_init_data(raw.replace("esyle", "hacker"))
+        self.assertIsNotNone(verified)
+        self.assertEqual(verified["id"], 7856557891)
+        self.assertEqual(verified["username"], "esyle")
+        self.assertIsNone(tampered)
+
+    def test_deep_link_login_and_poll_creates_session(self):
+        class FakeFrom:
+            id = 7856557891
+            first_name = "Egor"
+            last_name = ""
+            username = "esyle"
+
+        class FakeMessage:
+            def __init__(self):
+                self.from_user = FakeFrom()
+                self.answers = []
+
+            async def answer(self, text, **kwargs):
+                self.answers.append(text)
+
+        codes = {}
+        with mock.patch.object(bot, "WEB_LOGIN_CODES", codes), \
+                mock.patch.object(bot, "_rate_limited", return_value=False), \
+                mock.patch.object(bot, "BOT_USERNAME", "mp3ier_bot"), \
+                mock.patch.object(bot, "ALLOWED_USERS", set()):
+            start = asyncio.run(bot.web_auth_start(
+                FakeWebRequest(headers={"Host": "airis-cm.ru"}),
+            ))
+            self.assertEqual(start.status, 200)
+            start_data = json.loads(start.body.decode("utf-8"))
+            code = start_data["code"]
+            self.assertTrue(start_data["url"].startswith("https://t.me/mp3ier_bot?start=login_"))
+
+            pending = asyncio.run(bot.web_auth_poll(
+                FakeWebRequest(query={"code": code}),
+            ))
+            self.assertEqual(pending.status, 202)
+
+            message = FakeMessage()
+            asyncio.run(bot.cmd_start(
+                message, types.SimpleNamespace(args="login_" + code),
+            ))
+            self.assertTrue(message.answers)
+            self.assertIn("Вход подтверждён", message.answers[0])
+            self.assertEqual(codes[code]["user"]["id"], 7856557891)
+
+            poll_request = FakeWebRequest(query={"code": code})
+            response = asyncio.run(bot.web_auth_poll(poll_request))
+            self.assertEqual(response.status, 200)
+            payload = json.loads(response.body.decode("utf-8"))
+            self.assertEqual(payload["user"]["id"], 7856557891)
+            cookie = response.cookies[bot.WEBAPP_SESSION_COOKIE].value
+            session_request = FakeWebRequest(cookies={bot.WEBAPP_SESSION_COOKIE: cookie})
+            session = bot._session_user(session_request)
+            self.assertEqual(session["id"], 7856557891)
+
+            stale = asyncio.run(bot.web_auth_poll(
+                FakeWebRequest(query={"code": code}),
+            ))
+            self.assertEqual(stale.status, 404)
+
+
+class StreamAndShareTests(unittest.TestCase):
+    def test_parse_range_variants(self):
+        self.assertEqual(bot._parse_range("bytes=0-99", 1000), (0, 99))
+        self.assertEqual(bot._parse_range("bytes=100-", 1000), (100, 999))
+        self.assertEqual(bot._parse_range("bytes=-50", 1000), (950, 999))
+        self.assertIsNone(bot._parse_range("bytes=1000-", 1000))
+        self.assertIsNone(bot._parse_range("items=0-1", 1000))
+
+    def test_stream_cache_ready_and_store_threshold(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            cache_dir = Path(tmp)
+            with mock.patch.object(bot, "STREAM_CACHE_DIR", cache_dir):
+                self.assertIsNone(bot._stream_cache_if_ready(5))
+                small = cache_dir / "5.src"
+                small.write_bytes(b"x" * 500)
+                bot._store_stream_cache(small, 5)
+                self.assertFalse((cache_dir / "5.mp3").exists())
+                full = cache_dir / "6.src"
+                full.write_bytes(b"ID3" + b"x" * 4096)
+                bot._store_stream_cache(full, 6)
+                ready = bot._stream_cache_if_ready(6)
+                self.assertEqual(ready, cache_dir / "6.mp3")
+                self.assertEqual(ready.read_bytes(), full.read_bytes())
+
+    def test_stream_cache_hit_returns_file_without_provider(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            cache_dir = Path(tmp)
+            cached = cache_dir / "55.mp3"
+            cached.write_bytes(b"ID3" + b"a" * 4096)
+            request = FakeWebRequest(match_info={"id": "55"})
+            with mock.patch.object(bot, "_session_user", return_value={"id": 1}), \
+                    mock.patch.object(bot, "track_row_by_id", return_value={
+                        "id": 55, "track_id": "yandex:y1", "title": "Song",
+                        "artist": "Artist", "duration_ms": 200_000,
+                    }), mock.patch.object(bot, "STREAM_CACHE_DIR", cache_dir), \
+                    mock.patch.object(bot, "PROVIDERS", {}), \
+                    mock.patch.object(bot, "fetch_track_obj", mock.AsyncMock(
+                        side_effect=AssertionError("cache hit must not fetch track"),
+                    )):
+                response = asyncio.run(bot.web_stream(request))
+        from aiohttp import web
+        self.assertIsInstance(response, web.FileResponse)
+        self.assertEqual(response.status, 200)
+        self.assertEqual(response.headers["Content-Type"], "audio/mpeg")
+        self.assertEqual(response.headers["Accept-Ranges"], "bytes")
+        self.assertIn("max-age=86400", response.headers["Cache-Control"])
+
+    def test_public_file_url_prefers_webapp_url_and_forwarded_prefix(self):
+        request = FakeWebRequest(headers={
+            "X-Forwarded-Proto": "https",
+            "X-Forwarded-Host": "airis-cm.ru",
+            "X-Original-URI": "/music/api/share",
+        })
+        with mock.patch.object(bot, "WEBAPP_URL", "https://airis-cm.ru/music"):
+            self.assertEqual(
+                bot._public_file_url(request, "tok"),
+                "https://airis-cm.ru/music/api/pub/tok",
+            )
+        with mock.patch.object(bot, "WEBAPP_URL", ""):
+            self.assertEqual(
+                bot._public_file_url(request, "tok"),
+                "https://airis-cm.ru/music/api/pub/tok",
+            )
+
+    def test_share_reuses_stream_cache_and_prepares_inline_message(self):
+        class FakeBot:
+            def __init__(self):
+                self.prepared = None
+
+            async def save_prepared_inline_message(self, **kwargs):
+                self.prepared = kwargs
+                return types.SimpleNamespace(id="share-ok")
+
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            cache_dir = root / "stream_cache"
+            download_dir = root / "downloads"
+            cache_dir.mkdir()
+            download_dir.mkdir()
+            cached = cache_dir / "77.mp3"
+            cached.write_bytes(b"ID3" + b"z" * 4096)
+            row = {
+                "id": 77, "title": "Песня", "artist": "Кино",
+                "duration_ms": 200_000, "track_id": "yandex:y1",
+            }
+            track = {
+                "provider": "yandex", "id": "y1", "title": "Песня",
+                "artist": "Кино", "duration_ms": 200_000,
+            }
+            bot_stub = FakeBot()
+            request = FakeWebRequest(
+                body={"id": 77},
+                headers={
+                    "X-Forwarded-Proto": "https",
+                    "X-Forwarded-Host": "airis-cm.ru",
+                    "X-Original-URI": "/music/api/share",
+                },
+            )
+            download_meta = {}
+            with mock.patch.object(bot, "_session_user", return_value={"id": 123}), \
+                    mock.patch.object(bot, "_rate_limited", return_value=False), \
+                    mock.patch.object(bot, "PROVIDERS", {"yandex": object()}), \
+                    mock.patch.object(bot, "WEBAPP_URL", ""), \
+                    mock.patch.object(bot, "STREAM_CACHE_DIR", cache_dir), \
+                    mock.patch.object(bot, "DOWNLOAD_DIR", download_dir), \
+                    mock.patch.object(bot, "DOWNLOAD_META", download_meta), \
+                    mock.patch.object(bot, "track_row_by_id", return_value=row), \
+                    mock.patch.object(bot, "fetch_track_obj", mock.AsyncMock(return_value=track)), \
+                    mock.patch.object(bot, "download_track", mock.AsyncMock(
+                        side_effect=AssertionError("share must reuse stream cache"),
+                    )), mock.patch.object(bot, "tag_mp3", lambda *a, **k: None), \
+                    mock.patch.object(bot, "_download_filename", return_value="kino.mp3"), \
+                    mock.patch.object(bot, "_display_title", return_value="Кино"), \
+                    mock.patch.object(bot, "inline_thumbnail_url", return_value=None), \
+                    mock.patch.object(bot, "_BOT", bot_stub):
+                response = asyncio.run(bot.web_share(request))
+            self.assertEqual(response.status, 200)
+            data = json.loads(response.body.decode("utf-8"))
+            self.assertEqual(data, {"mode": "share", "share_id": "share-ok"})
+            prepared = bot_stub.prepared
+            self.assertIsNotNone(prepared)
+            self.assertTrue(prepared["allow_user_chats"])
+            self.assertTrue(prepared["allow_bot_chats"])
+            self.assertIn("https://airis-cm.ru/music/api/pub/", prepared["result"].audio_url)
+            token = prepared["result"].audio_url.rsplit("/", 1)[-1]
+            self.assertTrue((download_dir / f"{token}.mp3").is_file())
+            self.assertIn(token, download_meta)
+            self.assertGreater(download_meta[token]["expires"], time.time() + 86400)
+
+    def test_share_direct_sends_audio_and_caches_file_id(self):
+        class FakeBot:
+            def __init__(self):
+                self.sent = None
+
+            async def send_audio(self, **kwargs):
+                self.sent = kwargs
+                return types.SimpleNamespace(audio=types.SimpleNamespace(file_id="file123"))
+
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            cache_dir = root / "stream_cache"
+            download_dir = root / "downloads"
+            cache_dir.mkdir()
+            download_dir.mkdir()
+            row = {
+                "id": 88, "title": "Трек", "artist": "Артист",
+                "duration_ms": 180_000, "track_id": "vk:1_2",
+            }
+            track = {
+                "provider": "vk", "id": "1_2", "title": "Трек",
+                "artist": "Артист", "duration_ms": 180_000,
+            }
+            bot_stub = FakeBot()
+            set_file_id = mock.Mock()
+
+            def fake_download(_track, dst):
+                dst.write_bytes(b"ID3" + b"m" * 4096)
+
+            with mock.patch.object(bot, "_session_user", return_value={"id": 123}), \
+                    mock.patch.object(bot, "_rate_limited", return_value=False), \
+                    mock.patch.object(bot, "PROVIDERS", {"vk": object()}), \
+                    mock.patch.object(bot, "STREAM_CACHE_DIR", cache_dir), \
+                    mock.patch.object(bot, "DOWNLOAD_DIR", download_dir), \
+                    mock.patch.object(bot, "DOWNLOAD_META", {}), \
+                    mock.patch.object(bot, "track_row_by_id", return_value=row), \
+                    mock.patch.object(bot, "fetch_track_obj", mock.AsyncMock(return_value=track)), \
+                    mock.patch.object(bot, "download_track", side_effect=fake_download), \
+                    mock.patch.object(bot, "tag_mp3", lambda *a, **k: None), \
+                    mock.patch.object(bot, "_download_filename", return_value="track.mp3"), \
+                    mock.patch.object(bot, "_display_title", return_value="Трек"), \
+                    mock.patch.object(bot, "get_thumbnail", mock.AsyncMock(return_value=None)), \
+                    mock.patch.object(bot, "audio_caption", lambda *a, **k: "caption"), \
+                    mock.patch.object(bot, "set_file_id", set_file_id), \
+                    mock.patch.object(bot, "_BOT", bot_stub):
+                response = asyncio.run(bot.web_share(
+                    FakeWebRequest(body={"id": 88, "direct": True}),
+                ))
+            self.assertEqual(response.status, 200)
+            data = json.loads(response.body.decode("utf-8"))
+            self.assertEqual(data, {"mode": "message"})
+            self.assertIsNotNone(bot_stub.sent)
+            self.assertEqual(bot_stub.sent["chat_id"], 123)
+            self.assertEqual(bot_stub.sent["title"], "Трек")
+            set_file_id.assert_called_once_with(88, "file123")
+            self.assertTrue((cache_dir / "88.mp3").is_file())
+
+
+class HealthEndpointTests(unittest.TestCase):
+    def test_health_reports_active_search_sources_not_ytdlp_only(self):
+        fake_provider = types.SimpleNamespace(search_enabled=True)
+        disabled_provider = types.SimpleNamespace(search_enabled=False)
+        with mock.patch.object(bot, "PROVIDERS", {
+            "audius": fake_provider, "dydki": disabled_provider,
+        }), mock.patch.object(bot.shutil, "which", return_value=None):
+            response = asyncio.run(bot.web_yt_health(FakeWebRequest()))
+        self.assertEqual(response.status, 200)
+        data = json.loads(response.body.decode("utf-8"))
+        self.assertTrue(data["ok"])
+        self.assertEqual(data["providers"], ["audius"])
+        self.assertFalse(data["ytdlp_ok"])
+
+
+class FrontendAssetTests(unittest.TestCase):
+    @classmethod
+    def setUpClass(cls):
+        cls.root = Path(bot.__file__).resolve().parent / "webapp"
+        cls.html = (cls.root / "index.html").read_text(encoding="utf-8")
+        cls.js = (cls.root / "app.js").read_text(encoding="utf-8")
+        cls.css = (cls.root / "style.css").read_text(encoding="utf-8")
+
+    def test_hero_uses_bot_logo_3d_and_correct_drag_physics(self):
+        self.assertIn("assets/bot-logo.png", self.html)
+        self.assertIn("bot3d-coin", self.html)
+        self.assertNotIn("crystal", self.html.lower())
+        self.assertNotIn("setupCrystalControl", self.js)
+        self.assertIn("function setupHero3d()", self.js)
+        self.assertIn("rotX = Math.max(-1.15, Math.min(1.15, rotX - dy * 0.012))", self.js)
+        self.assertIn("rotY += spinSpeed() * dt", self.js)
+        self.assertIn("// Автовращение запускается сразу после отпускания", self.js)
+        self.assertTrue((self.root / "assets" / "bot-logo.png").is_file())
+
+    def test_settings_reworked_with_symbolic_theme_and_customization(self):
+        self.assertIn('data-theme-choice="light"', self.html)
+        self.assertIn('data-theme-choice="dark"', self.html)
+        for group in ("accent", "font", "radius", "heroSpin"):
+            self.assertIn(f'data-choice="{group}"', self.html)
+        self.assertNotIn("Профиль и статистика", self.html)
+        self.assertNotIn("Бот MP3ier", self.html)
+        self.assertNotIn("Версия 8", self.html)
+        self.assertNotIn("Версия 8", self.js)
+        self.assertIn("Версия 9", self.html)
+        self.assertIn("Версия 9", self.js)
+        self.assertIn('data-setting="prefetch"', self.html)
+        for token in ("data-accent=", "data-font=", "data-radius="):
+            self.assertIn(token, self.css)
+
+    def test_playback_cache_repeat_prefetch_login_and_share(self):
+        self.assertIn("AUDIO_CACHE_MAX = 8", self.js)
+        self.assertIn("audioCache", self.js)
+        self.assertIn("function prefetchAround()", self.js)
+        self.assertIn("repeatMode === 'one'", self.js)
+        self.assertIn("if (repeatMode === 'all')", self.js)
+        self.assertIn("cycleRepeatMode", self.js)
+        self.assertIn("tg.shareMessage", self.js)
+        self.assertIn("direct: true", self.js)
+        self.assertIn("api('api/auth/poll?code='", self.js)
+        self.assertIn("setInterval(tick, 1000)", self.js)
+        self.assertIn("Открыть Telegram", self.js)
+        self.assertIn("state.playlistBusy", self.js)
+
+    def test_gzip_assets_match_sources(self):
+        for name in ("app.js", "index.html", "style.css"):
+            source = (self.root / name).read_bytes()
+            gz_path = self.root / (name + ".gz")
+            self.assertTrue(gz_path.is_file(), f"missing {gz_path}")
+            self.assertEqual(
+                gzip.decompress(gz_path.read_bytes()), source,
+                f"stale gzip artifact: {gz_path}",
+            )
 
 
 if __name__ == "__main__":
