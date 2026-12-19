@@ -1862,7 +1862,7 @@ function openTrackActions(track) {
       actionBtn('sheet-add', 'blue', 'i-plus', 'В плейлист') +
       actionBtn('sheet-lyrics', 'purple', 'i-lyrics', 'Текст песни') +
       actionBtn('sheet-share', 'green', 'i-share', 'Поделиться') +
-      actionBtn('sheet-download', 'gray', 'i-download', 'Скачать MP3') +
+      actionBtn('sheet-download', 'gray', 'i-download', 'Скачать трек') +
     '</div>'
   );
 }
@@ -1985,7 +1985,7 @@ function openShare(track) {
     '<div class="empty-state" style="padding:4px 0 0"><div class="duck" data-duck="send"></div></div>' +
     '<div class="sheet-actions">' +
       actionBtn('share-send', 'cyan', 'i-telegram', 'Отправить в Telegram', 'Бот пришлёт аудио в чат') +
-      actionBtn('share-download', 'blue', 'i-download', 'Скачать MP3', 'Файл с обложкой и тегами') +
+      actionBtn('share-download', 'blue', 'i-download', 'Скачать трек', 'Файл с обложкой и тегами') +
     '</div>'
   );
   mountDucks($('sheetBody'));
@@ -2117,11 +2117,12 @@ async function checkHealth() {
     if (val) val.textContent = ok ? 'OK' : 'Сбой';
     if (label) {
       const names = {
-        ytmusic: 'ytmusicapi', newpipe: 'NewPipe', youtubejs: 'YouTube.js',
-        verome: 'Verome API', invidious: 'Invidious', youtube: 'YouTube',
+        youtube_web: 'YouTube API', ytmusic: 'ytmusicapi', newpipe: 'NewPipe',
+        youtubejs: 'YouTube.js', verome: 'Verome API', invidious: 'Invidious',
+        youtube: 'YouTube',
       };
       const list = Array.isArray(r && r.providers) ? r.providers : [];
-      const active = ['ytmusic', 'newpipe', 'youtubejs', 'verome', 'invidious']
+      const active = ['youtube_web', 'ytmusic', 'newpipe', 'youtubejs', 'verome', 'invidious']
         .filter((key) => list.includes(key))
         .map((key) => names[key] || key);
       label.textContent = ok ? (active.join(', ') || 'Источники доступны') : 'Источники недоступны';

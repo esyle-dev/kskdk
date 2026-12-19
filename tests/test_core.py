@@ -93,6 +93,21 @@ class RankingAndMergeTests(unittest.TestCase):
         self.assertTrue(bot._marker_present("Live at Wembley", ("live",)))
         self.assertTrue(bot._marker_present("Greatest Hits", ("greatest hits",)))
 
+    def test_junk_filter_does_not_drop_dabro_or_meditation(self):
+        dabro = self._track(
+            1, "Юность", "Группа Dabro / Дабро",
+            provider="youtube", id="aqsgyOhrRMY",
+        )
+        self.assertIsNotNone(bot._prepare_candidate(dabro, "dabro юность", 0))
+        meditation = self._track(
+            2, "Meditation", "Some Artist", provider="youtube", id="abcdefghijk",
+        )
+        self.assertIsNotNone(bot._prepare_candidate(meditation, "meditation", 0))
+        karaoke = self._track(
+            3, "Песня (Karaoke)", "Кино", provider="youtube", id="jklmnopqrst",
+        )
+        self.assertIsNone(bot._prepare_candidate(karaoke, "Кино песня", 0))
+
     def test_compilation_and_various_artists_suppressed(self):
         original = self._track(1, "Группа крови", "Кино", album="Группа крови")
         compilation = self._track(
@@ -551,6 +566,7 @@ class ProviderInitTests(unittest.TestCase):
 
         with mock.patch.multiple(
             bot,
+            YouTubeWebClient=FakeSearch,
             YTMusicClient=FakeSearch,
             NewPipeClient=FakeSearch,
             YouTubeJsClient=FakeSearch,
@@ -562,9 +578,9 @@ class ProviderInitTests(unittest.TestCase):
 
         self.assertEqual(
             set(providers),
-            {"ytmusic", "newpipe", "youtubejs", "verome", "invidious", "youtube"},
+            {"youtube_web", "ytmusic", "newpipe", "youtubejs", "verome", "invidious", "youtube"},
         )
-        self.assertEqual(created["search"], 5)
+        self.assertEqual(created["search"], 6)
         self.assertIs(providers["youtube"].search_enabled, False)
         for old_name in (
             "yandex", "vk", "audius", "dydki", "archive",
@@ -678,6 +694,131 @@ class YouTubeSearchProviderTests(unittest.TestCase):
         self.assertEqual(tracks[0]["key"], "youtube:fh48h1gclVQ")
         self.assertEqual(tracks[0]["artist"], "Ицык Цыпер")
         self.assertEqual(tracks[0]["duration_ms"], 130000)
+
+    def test_youtube_web_client_parses_innertube_search(self):
+        payload = {
+            "contents": {
+                "twoColumnSearchResultsRenderer": {
+                    "primaryContents": {
+                        "sectionListRenderer": {
+                            "contents": [{
+                                "itemSectionRenderer": {
+                                    "contents": [
+                                        {
+                                            "videoRenderer": {
+                                                "videoId": "fh48h1gclVQ",
+                                                "title": {"runs": [{"text": "Ицык Цыпер - Нефертити"}]},
+                                                "lengthText": {"simpleText": "2:10"},
+                                                "ownerText": {"runs": [{"text": "Ицык Цыпер"}]},
+                                                "thumbnail": {"thumbnails": [
+                                                    {"url": "https://i.ytimg.com/vi/fh48h1gclVQ/hq.jpg", "width": 480},
+                                                ]},
+                                            },
+                                        },
+                                        {
+                                            "videoRenderer": {
+                                                "videoId": "fh48h1gclVQ",
+                                                "title": {"simpleText": "дубль"},
+                                            },
+                                        },
+                                    ],
+                                },
+                            }],
+                        },
+                    },
+                },
+            },
+        }
+
+        class Resp:
+            status_code = 200
+
+            @staticmethod
+            def raise_for_status():
+                return None
+
+            @staticmethod
+            def json():
+                return payload
+
+        client = bot.YouTubeWebClient()
+        with mock.patch.object(client.session, "post", return_value=Resp()) as post:
+            tracks = client.search("нефертити", 10)
+        self.assertEqual(post.call_count, 1)
+        self.assertEqual(len(tracks), 1)
+        self.assertEqual(tracks[0]["provider"], "youtube")
+        self.assertEqual(tracks[0]["key"], "youtube:fh48h1gclVQ")
+        self.assertEqual(tracks[0]["duration_ms"], 130000)
+        self.assertEqual(tracks[0]["artist"], "Ицык Цыпер")
+        self.assertIn("Нефертити", tracks[0]["title"])
+
+    def test_invidious_audio_rotates_itags_and_caches_final_url(self):
+        class Resp:
+            def __init__(self, status, headers=None, body=b"", url=""):
+                self.status_code = status
+                self.headers = headers or {}
+                self._body = body
+                self.url = url
+                self.closed = False
+
+            def close(self):
+                self.closed = True
+
+            def iter_content(self, chunk_size=65536):
+                if self._body:
+                    yield self._body
+
+        client = bot.InvidiousClient()
+        latest_calls = []
+        stream_calls = []
+
+        def fake_get(url, *args, **kwargs):
+            if url.endswith("/latest_version"):
+                itag = str((kwargs.get("params") or {}).get("itag"))
+                latest_calls.append(itag)
+                if itag == "140":
+                    return Resp(302, {"Location": "https://comp.example/latest?id=x&itag=140"})
+                return Resp(302, {"Location": "https://comp.example/latest?id=x&itag=251"})
+            stream_calls.append((url, (kwargs.get("headers") or {}).get("Range")))
+            if "itag=140" in url:
+                return Resp(403, {"Content-Type": "text/html"}, url=url)
+            if "comp.example/latest" in url:
+                return Resp(206, {
+                    "Content-Type": "audio/webm",
+                    "Content-Range": "bytes 0-1023/2048",
+                }, body=b"\x1a\x45\xdf\xa3" + b"x" * 64,
+                    url="https://final.example/videoplayback?itag=251")
+            return Resp(206, {
+                "Content-Type": "audio/webm",
+                "Content-Range": "bytes 1000-1023/2048",
+            }, body=b"x" * 16, url=url)
+
+        with mock.patch.object(client.session, "get", side_effect=fake_get):
+            response = client.open_audio("fh48h1gclVQ", "bytes=0-1023")
+            self.assertEqual(response.status_code, 206)
+            self.assertEqual(response.headers["Content-Type"], "audio/webm")
+            self.assertEqual(latest_calls, ["140", "251"])
+            # Кэшируется финальный URL после редиректа companion-прокси.
+            cached = client._audio_cache["fh48h1gclVQ"]
+            self.assertEqual(cached["itag"], 251)
+            self.assertEqual(cached["url"], "https://final.example/videoplayback?itag=251")
+            # Второй Range-запрос идёт сразу по кэшированной ссылке.
+            response2 = client.open_audio("fh48h1gclVQ", "bytes=1000-1023")
+            self.assertEqual(response2.status_code, 206)
+            self.assertEqual(latest_calls, ["140", "251"])
+            self.assertEqual(
+                stream_calls[-1][0], "https://final.example/videoplayback?itag=251",
+            )
+            self.assertEqual(stream_calls[-1][1], "bytes=1000-1023")
+
+    def test_youtube_video_id_extraction(self):
+        self.assertEqual(bot._youtube_video_id("fh48h1gclVQ"), "fh48h1gclVQ")
+        self.assertEqual(
+            bot._youtube_video_id("https://www.youtube.com/watch?v=fh48h1gclVQ&t=1"),
+            "fh48h1gclVQ",
+        )
+        self.assertEqual(bot._youtube_video_id("youtube:fh48h1gclVQ"), "fh48h1gclVQ")
+        self.assertEqual(bot._youtube_video_id("bad"), "")
 
     def test_wave_search_client_prefers_new_search_sources(self):
         fake = types.SimpleNamespace(search_enabled=True)
@@ -1319,12 +1460,12 @@ class FrontendAssetTests(unittest.TestCase):
         self.assertIn("response.status === 413", self.js)
         self.assertIn("Загружаем обложку…", self.js)
         for label in (
-            "ytmusicapi", "NewPipe Extractor", "YouTube.js",
+            "YouTube API", "ytmusicapi", "NewPipe Extractor", "YouTube.js",
             "Verome API", "Invidious",
         ):
             self.assertIn(label, self.html)
         self.assertNotIn("Yandex Music", self.html)
-        for key in ("ytmusic", "newpipe", "youtubejs", "verome", "invidious"):
+        for key in ("youtube_web", "ytmusic", "newpipe", "youtubejs", "verome", "invidious"):
             self.assertIn(key, self.js)
 
     def test_playback_cache_repeat_prefetch_login_and_share(self):

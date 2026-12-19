@@ -31,6 +31,7 @@ import queue
 import re
 import secrets
 import shutil
+import signal
 import sqlite3
 import subprocess
 import tempfile
@@ -452,7 +453,7 @@ def _wave_available(user_id: int) -> bool:
 
 def _wave_search_clients() -> list[object]:
     """Поисковые клиенты для волны в порядке приоритета (без playback-only)."""
-    order = ("ytmusic", "newpipe", "youtubejs", "invidious", "verome")
+    order = ("youtube_web", "ytmusic", "newpipe", "youtubejs", "invidious", "verome")
     out: list[object] = []
     for key in order:
         client = PROVIDERS.get(key)
@@ -3853,6 +3854,157 @@ def _pick_thumbnail_url(value, prefer_large: bool = True) -> str:
     return best
 
 
+class YouTubeWebClient:
+    """Прямой InnerTube WEB-поиск YouTube (без yt-dlp): быстрый и стабильный."""
+
+    name = "youtube_web"
+    _API_URL = (
+        "https://www.youtube.com/youtubei/v1/search"
+        "?key=AIzaSyAO_FJ2SlqU8Q4STEHLGCilw_Y9_11qcW8&prettyPrint=false"
+    )
+    _CLIENT_VERSION = "2.20240726.00.00"
+    _UA = (
+        "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 "
+        "(KHTML, like Gecko) Chrome/124.0.0.0 Safari/537.36"
+    )
+
+    def __init__(self):
+        self.session = requests.Session()
+        self.session.headers.update({
+            "User-Agent": self._UA,
+            "Accept": "application/json",
+            "Accept-Language": "ru-RU,ru;q=0.9,en;q=0.8",
+        })
+
+    def _parse_tracks(self, data, count: int) -> list[dict]:
+        out: list[dict] = []
+        seen: set[str] = set()
+
+        def add_renderer(vr: dict) -> None:
+            if len(out) >= count:
+                return
+            vid = vr.get("videoId")
+            if (
+                not isinstance(vid, str)
+                or not _YOUTUBE_ID_RE.fullmatch(vid)
+                or vid in seen
+            ):
+                return
+            title = _runs_text(vr.get("title"))
+            if not title:
+                return
+            length = _runs_text(vr.get("lengthText")) or vr.get("lengthSeconds") or 0
+            owner = (
+                _runs_text(vr.get("ownerText"))
+                or _runs_text(vr.get("longBylineText"))
+                or _runs_text(vr.get("shortBylineText"))
+            )
+            thumb = _pick_thumbnail_url(vr.get("thumbnail"))
+            track = _youtube_normalize_track(
+                vid,
+                title=title,
+                artist=owner,
+                duration=length,
+                thumbnail=thumb,
+                explicit_artist=False,
+            )
+            if track is not None:
+                seen.add(vid)
+                out.append(track)
+
+        def walk(node) -> None:
+            if len(out) >= count:
+                return
+            if isinstance(node, dict):
+                for key in ("videoRenderer", "compactVideoRenderer", "gridVideoRenderer"):
+                    renderer = node.get(key)
+                    if isinstance(renderer, dict):
+                        add_renderer(renderer)
+                for value in node.values():
+                    walk(value)
+            elif isinstance(node, list):
+                for value in node:
+                    walk(value)
+
+        walk(data)
+        return out[:count]
+
+    def _search_api(self, query: str, count: int) -> list[dict]:
+        body = {
+            "context": {
+                "client": {
+                    "clientName": "WEB",
+                    "clientVersion": self._CLIENT_VERSION,
+                    "hl": "ru",
+                    "gl": "RU",
+                    "userAgent": self._UA,
+                }
+            },
+            "query": query,
+        }
+        headers = {
+            "Content-Type": "application/json",
+            "X-YouTube-Client-Name": "1",
+            "X-YouTube-Client-Version": self._CLIENT_VERSION,
+        }
+        response = self.session.post(
+            self._API_URL, json=body, headers=headers, timeout=4.5,
+        )
+        response.raise_for_status()
+        data = response.json()
+        if not isinstance(data, dict):
+            return []
+        return self._parse_tracks(data, count)
+
+    def _search_html(self, query: str, count: int) -> list[dict]:
+        response = self.session.get(
+            "https://www.youtube.com/results",
+            params={"search_query": query},
+            timeout=4.0,
+        )
+        response.raise_for_status()
+        marker = "ytInitialData = "
+        idx = response.text.find(marker)
+        if idx < 0:
+            return []
+        data, _ = json.JSONDecoder().raw_decode(response.text[idx + len(marker):])
+        return self._parse_tracks(data, count)
+
+    def search(self, query: str, limit: int = 20) -> list[dict]:
+        count = max(1, min(int(limit or 20), 50))
+        last_error: Exception | None = None
+        started = time.monotonic()
+        for method in (self._search_api, self._search_html):
+            if time.monotonic() - started > 4.0:
+                break
+            try:
+                tracks = method(query, count)
+                if tracks:
+                    return tracks
+            except Exception as exc:
+                last_error = exc
+                log.info("youtube_web %s failed: %s", method.__name__, exc)
+        if last_error is not None:
+            raise ProviderError(f"youtube_web: {last_error}") from last_error
+        return []
+
+    def suggest(self, query: str, limit: int = 8) -> list[str]:
+        try:
+            response = self.session.get(
+                "https://suggestqueries.google.com/complete/search",
+                params={"client": "firefox", "ds": "yt", "hl": "ru", "q": query},
+                timeout=2.5,
+            )
+            response.raise_for_status()
+            data = response.json()
+            items = data[1] if isinstance(data, list) and len(data) > 1 else []
+            if not isinstance(items, list):
+                return []
+            return [str(item)[:120] for item in items if item][:limit]
+        except Exception:
+            return []
+
+
 class YTMusicClient:
     """ytmusicapi: поиск песен через внутренний API YouTube Music."""
 
@@ -4052,7 +4204,8 @@ class _LineDaemonClient:
     def _request(self, query: str, limit: int) -> list[dict] | None:
         if not self.is_ready():
             self.start()
-            return None
+            if not self._ready.wait(timeout=min(2.5, self._request_timeout)):
+                return None
         if not self._result_lock.acquire(blocking=False):
             # Помощник занят другим запросом; не копим очередь.
             return None
@@ -4286,6 +4439,222 @@ class InvidiousClient:
         self._instances_ts = 0.0
         self._instances_lock = threading.Lock()
         self._dead_until: dict[str, float] = {}
+        self._audio_cache: dict[str, dict] = {}
+        self._audio_cache_lock = threading.Lock()
+
+    _AUDIO_ITAGS = (140, 251)
+    _AUDIO_CACHE_TTL = float(os.getenv("INVIDIOUS_AUDIO_URL_TTL", "900"))
+    _AUDIO_UA = (
+        "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 "
+        "(KHTML, like Gecko) Chrome/124.0 Safari/537.36"
+    )
+
+    def _audio_instances(self) -> list[str]:
+        """Порядок инстансов для аудио: проверенный основной всегда первым."""
+        with self._instances_lock:
+            candidates = list(self._instances)
+        now = time.monotonic()
+        primary = self._FALLBACK_INSTANCES[0]
+        ordered: list[str] = []
+        if primary in candidates:
+            ordered.append(primary)
+        ordered.extend(
+            base for base in candidates
+            if base not in ordered and self._dead_until.get(base, 0.0) <= now
+        )
+        ordered.extend(
+            base for base in self._FALLBACK_INSTANCES
+            if base not in ordered
+        )
+        return ordered
+
+    @staticmethod
+    def _audio_headers(range_header: str | None = None) -> dict:
+        headers = {
+            "User-Agent": InvidiousClient._AUDIO_UA,
+            "Accept": "*/*",
+        }
+        if range_header:
+            headers["Range"] = range_header
+        return headers
+
+    @staticmethod
+    def _audio_response_ok(response) -> bool:
+        if response.status_code not in (200, 206):
+            return False
+        ctype = (response.headers.get("Content-Type") or "").lower()
+        return "audio" in ctype or "octet-stream" in ctype or "video/mp4" in ctype
+
+    def invalidate_audio(self, video_id: str) -> None:
+        with self._audio_cache_lock:
+            self._audio_cache.pop(str(video_id or ""), None)
+
+    def resolve_audio(self, video_id: str, skip: set[tuple[str, int]] | None = None) -> dict:
+        """Возвращает (и кэширует) прямую аудио-ссылку через /latest_version."""
+        video_id = str(video_id or "").strip()
+        if not _YOUTUBE_ID_RE.fullmatch(video_id):
+            raise ProviderError("invidious: некорректный video id")
+        skip = skip or set()
+        now = time.monotonic()
+        with self._audio_cache_lock:
+            entry = self._audio_cache.get(video_id)
+        if (
+            entry
+            and now - float(entry.get("ts") or 0.0) < self._AUDIO_CACHE_TTL
+            and (entry.get("base"), entry.get("itag")) not in skip
+        ):
+            return dict(entry)
+        last_error = ""
+        for base in self._audio_instances()[:4]:
+            for itag in self._AUDIO_ITAGS:
+                if (base, itag) in skip:
+                    continue
+                started = time.monotonic()
+                try:
+                    resolve = self.session.get(
+                        base + "/latest_version",
+                        params={"id": video_id, "itag": str(itag), "local": "true"},
+                        headers={
+                            "User-Agent": self._AUDIO_UA,
+                            "Accept": "*/*",
+                        },
+                        timeout=(4, 8),
+                        allow_redirects=False,
+                        stream=True,
+                    )
+                    status = resolve.status_code
+                    location = resolve.headers.get("Location") or ""
+                    resolve.close()
+                    if status not in (301, 302, 303, 307, 308) or not location:
+                        last_error = f"{base}: HTTP {status}"
+                        continue
+                    target = urljoin(base + "/", location)
+                    ctype = "audio/webm" if itag in (249, 250, 251) else "audio/mp4"
+                    entry = {
+                        "url": target,
+                        "ctype": ctype,
+                        "itag": itag,
+                        "base": base,
+                        "ts": time.monotonic(),
+                    }
+                    with self._audio_cache_lock:
+                        self._audio_cache[video_id] = entry
+                    log.info(
+                        "invidious: audio resolved id=%s itag=%s in %.2fs (%s)",
+                        video_id, itag, time.monotonic() - started, base,
+                    )
+                    return dict(entry)
+                except Exception as exc:
+                    last_error = f"{base} itag={itag}: {exc}"
+                    log.info(
+                        "invidious: audio resolve failed id=%s itag=%s: %s",
+                        video_id, itag, exc,
+                    )
+        raise ProviderError(
+            f"invidious: не удалось получить аудио {video_id}: {last_error[:180]}"
+        )
+
+    def open_audio(self, video_id: str, range_header: str | None = None):
+        """Открывает аудио-поток Invidious с Range; кэширует прямую ссылку."""
+        video_id = str(video_id or "").strip()
+        headers = self._audio_headers(range_header)
+        now = time.monotonic()
+        with self._audio_cache_lock:
+            entry = self._audio_cache.get(video_id)
+        if entry and now - float(entry.get("ts") or 0.0) < self._AUDIO_CACHE_TTL:
+            try:
+                response = self.session.get(
+                    entry["url"], headers=headers, stream=True,
+                    timeout=(5, 20), allow_redirects=True,
+                )
+                if self._audio_response_ok(response):
+                    return response
+                status = response.status_code
+                response.close()
+                log.info(
+                    "invidious: cached audio url rejected id=%s http=%s",
+                    video_id, status,
+                )
+            except Exception as exc:
+                log.info(
+                    "invidious: cached audio url failed id=%s: %s",
+                    video_id, exc,
+                )
+            self.invalidate_audio(video_id)
+
+        last_error = ""
+        failed: set[tuple[str, int]] = set()
+        for attempt in range(6):
+            try:
+                resolved = self.resolve_audio(video_id, skip=failed)
+            except ProviderError as exc:
+                last_error = str(exc)
+                break
+            target = resolved.get("url")
+            identity = (str(resolved.get("base") or ""), int(resolved.get("itag") or 0))
+            if not target:
+                failed.add(identity)
+                continue
+            try:
+                response = self.session.get(
+                    target, headers=headers, stream=True,
+                    timeout=(5, 20), allow_redirects=True,
+                )
+                if self._audio_response_ok(response):
+                    # Обновляем кэш финальным URL (после редиректа).
+                    final_url = response.url or target
+                    if final_url != target:
+                        with self._audio_cache_lock:
+                            cached = self._audio_cache.get(video_id)
+                            if cached:
+                                cached["url"] = final_url
+                    return response
+                status = response.status_code
+                ctype = response.headers.get("Content-Type")
+                response.close()
+                last_error = f"HTTP {status} {ctype or ''}".strip()
+            except Exception as exc:
+                last_error = str(exc)
+            log.info(
+                "invidious: audio open failed id=%s attempt=%s itag=%s: %s",
+                video_id, attempt + 1, resolved.get("itag"), last_error,
+            )
+            failed.add(identity)
+            self.invalidate_audio(video_id)
+        raise ProviderError(
+            f"invidious: не удалось открыть аудио {video_id}: {last_error[:180]}"
+        )
+
+    def download_audio(
+        self, video_id: str, dst: Path, force: bool = False,
+        timeout: float | None = None,
+    ) -> None:
+        """Скачивает аудио (m4a/webm) во временный файл dst для конвертации в MP3."""
+        if force:
+            self.invalidate_audio(video_id)
+        limit = float(timeout if timeout is not None else max(
+            HTTP_DOWNLOAD_TIMEOUT,
+            float(os.getenv("YM_YT_AUDIO_DOWNLOAD_TIMEOUT", "240")),
+        ))
+        deadline = time.monotonic() + limit
+        response = self.open_audio(video_id, None)
+        try:
+            first = b""
+            with dst.open("wb") as fh:
+                for chunk in response.iter_content(chunk_size=256 * 1024):
+                    if time.monotonic() > deadline:
+                        raise TimeoutError(
+                            f"invidious: download timed out after {limit:.0f}s"
+                        )
+                    if not chunk:
+                        continue
+                    if not first:
+                        first = chunk
+                    fh.write(chunk)
+            if len(first) < 16 or dst.stat().st_size <= 1024:
+                raise ProviderError("invidious: пустой аудиофайл")
+        finally:
+            response.close()
 
     def _refresh_instances(self) -> None:
         now = time.monotonic()
@@ -4416,6 +4785,20 @@ class InvidiousClient:
             except Exception:
                 continue
         return []
+
+
+_INVIDIOUS_AUDIO_FALLBACK: object | None = None
+
+
+def _get_invidious_client() -> object:
+    """Общий Invidious-клиент для playback/download (даже вне _init_providers)."""
+    global _INVIDIOUS_AUDIO_FALLBACK
+    client = PROVIDERS.get("invidious")
+    if client is not None and callable(getattr(client, "open_audio", None)):
+        return client
+    if _INVIDIOUS_AUDIO_FALLBACK is None:
+        _INVIDIOUS_AUDIO_FALLBACK = InvidiousClient()
+    return _INVIDIOUS_AUDIO_FALLBACK
 
 
 class WikimediaCommonsClient:
@@ -4845,6 +5228,7 @@ def _init_providers() -> dict:
     """Инициализация источников: только YouTube-поисковики + playback yt-dlp."""
     providers: dict[str, object] = {}
     specs = (
+        ("youtube_web", YouTubeWebClient),
         ("ytmusic", YTMusicClient),
         ("newpipe", NewPipeClient),
         ("youtubejs", YouTubeJsClient),
@@ -4944,13 +5328,26 @@ def _track_identity(track: dict) -> str:
 
 def _is_junk_track(track: dict, query: str) -> bool:
     q = _norm_text(query)
-    if any(word in q for word in ("karaoke", "instrumental", "cover", "remix", "ringtone")):
+    if any(
+        _marker_present(q, (word,)) or word in q
+        for word in ("karaoke", "instrumental", "cover", "remix", "ringtone")
+    ):
         return False
     text = _norm_text(
         f"{track.get('title') or ''} {track.get('artist') or ''}"
         f" {track.get('album') or ''} {track.get('version') or ''}"
     )
-    return any(word in text for word in _JUNK_WORDS)
+    for word in _JUNK_WORDS:
+        if word in q:
+            continue
+        # Для латиницы/кириллицы — только целые слова: иначе «dab»
+        # выкидывает все треки Dabro, а «edit» — Meditation.
+        if re.search(r"[\u4e00-\u9fff\u3040-\u30ff\uac00-\ud7af]", word):
+            if word in text:
+                return True
+        elif _marker_present(text, (word,)):
+            return True
+    return False
 
 
 def _marker_present(text: str, markers: tuple[str, ...]) -> bool:
@@ -5474,7 +5871,7 @@ async def search_all_detailed(query: str, limit: int = RESULTS_LIMIT) -> dict:
         return False
 
     playable = sum(1 for t in collected if t.get("playable", True))
-    need = max(6, min(int(limit), 24))
+    need = max(6, min(int(limit), 12))
     deadline = started + hard
     grace_deadline = min(deadline, started + soft + max(0.1, YANDEX_EARLY_GRACE))
     early_enough = False
@@ -5648,6 +6045,40 @@ def _http_download(url: str, dst: Path, headers: dict | None = None,
             raise ProviderError("пустой ответ от CDN")
 
 
+def _kill_process_group(proc) -> None:
+    """Убивает дочерний процесс и всех его потомков (ffmpeg/yt-dlp)."""
+    try:
+        os.killpg(proc.pid, signal.SIGKILL)
+    except ProcessLookupError:
+        pass
+    except Exception:
+        try:
+            proc.kill()
+        except Exception:
+            pass
+
+
+def _run_process_group(
+    cmd: list[str], timeout: float,
+    stdout=subprocess.DEVNULL, stderr=subprocess.PIPE,
+) -> subprocess.CompletedProcess:
+    """Popen в отдельной сессии: по таймауту умирает вся группа процессов."""
+    proc = subprocess.Popen(
+        cmd, stdin=subprocess.DEVNULL, stdout=stdout, stderr=stderr,
+        start_new_session=True,
+    )
+    try:
+        out, err = proc.communicate(timeout=timeout)
+    except subprocess.TimeoutExpired:
+        _kill_process_group(proc)
+        try:
+            proc.communicate(timeout=2)
+        except Exception:
+            pass
+        raise
+    return subprocess.CompletedProcess(cmd, proc.returncode, out, err)
+
+
 def _ffmpeg_to_mp3(src: str | Path, dst: Path, user_agent: str | None = None) -> None:
     """Конвертирует m4a/mp4/HLS в mp3 (JioSaavn, SoundCloud, VK m3u8)."""
     if shutil.which("ffmpeg") is None:
@@ -5657,15 +6088,12 @@ def _ffmpeg_to_mp3(src: str | Path, dst: Path, user_agent: str | None = None) ->
         cmd += ["-user_agent", user_agent]
     cmd += ["-i", str(src), "-vn", "-c:a", "libmp3lame", "-b:a", "192k", str(dst)]
     try:
-        subprocess.run(
-            cmd, check=True, timeout=FFMPEG_TIMEOUT,
-            stdout=subprocess.DEVNULL, stderr=subprocess.PIPE,
-        )
+        proc = _run_process_group(cmd, FFMPEG_TIMEOUT)
     except subprocess.TimeoutExpired as exc:
         raise TimeoutError(f"ffmpeg timed out after {FFMPEG_TIMEOUT:.0f}s") from exc
-    except subprocess.CalledProcessError as exc:
-        err = (exc.stderr or b"").decode("utf-8", "replace").strip().replace("\n", " ")[-300:]
-        raise ProviderError(f"ffmpeg failed: {err or f'code {exc.returncode}'}") from exc
+    if proc.returncode != 0:
+        err = (proc.stderr or b"").decode("utf-8", "replace").strip().replace("\n", " ")[-300:]
+        raise ProviderError(f"ffmpeg failed: {err or f'code {proc.returncode}'}")
 
 
 def _ensure_mp3(path: Path) -> None:
@@ -5682,6 +6110,44 @@ def _ensure_mp3(path: Path) -> None:
         _ffmpeg_to_mp3(tmp, path)
     finally:
         tmp.unlink(missing_ok=True)
+
+
+def _audio_kind(path: Path) -> str:
+    """Определяет контейнер загруженного файла по первым байтам."""
+    try:
+        with path.open("rb") as fh:
+            head = fh.read(64)
+    except OSError:
+        return "mp3"
+    if head.startswith(b"\x1a\x45\xdf\xa3"):
+        return "webm"
+    if b"ftyp" in head[:16] or b"moov" in head[:16]:
+        return "m4a"
+    if _looks_like_audio(head):
+        return "mp3"
+    return "mp3"
+
+
+def _ensure_downloaded_extension(dst: Path) -> Path:
+    """Если скачался m4a/webm, переименовывает файл под правильное расширение."""
+    kind = _audio_kind(dst)
+    if kind in ("m4a", "webm") and dst.suffix.lower() != f".{kind}":
+        target = dst.with_suffix(f".{kind}")
+        try:
+            os.replace(dst, target)
+            return target
+        except OSError:
+            return dst
+    return dst
+
+
+def _download_content_type(path: Path | str) -> str:
+    suffix = Path(str(path)).suffix.lower()
+    if suffix == ".m4a":
+        return "audio/mp4"
+    if suffix == ".webm":
+        return "audio/webm"
+    return "audio/mpeg"
 
 
 _FAST_ALT_CACHE: dict[str, tuple[dict | None, float]] = {}
@@ -5792,19 +6258,15 @@ def _ytdlp_download_client(url: str, dst: Path, client: str) -> None:
             cmd += ["--extractor-args", f"youtube:player_client={client}"]
         cmd += [
             "-f", "251/140/bestaudio",
-            "-x", "--audio-format", "mp3", "--audio-quality", "192K",
             "-o", outtmpl, url,
         ]
         try:
-            subprocess.run(
-                cmd, check=True, timeout=YTDLP_TIMEOUT,
-                stdout=subprocess.DEVNULL, stderr=subprocess.PIPE,
-            )
+            proc = _run_process_group(cmd, YTDLP_TIMEOUT)
         except subprocess.TimeoutExpired as exc:
             raise TimeoutError(f"yt-dlp timed out after {YTDLP_TIMEOUT:.0f}s") from exc
-        except subprocess.CalledProcessError as exc:
-            err = (exc.stderr or b"").decode("utf-8", "replace").strip().replace("\n", " ")[-300:]
-            raise ProviderError(f"yt-dlp failed: {err or f'code {exc.returncode}'}") from exc
+        if proc.returncode != 0:
+            err = (proc.stderr or b"").decode("utf-8", "replace").strip().replace("\n", " ")[-300:]
+            raise ProviderError(f"yt-dlp failed: {err or f'code {proc.returncode}'}")
         produced = sorted(tmpdir.glob("audio.*"))
         if not produced:
             raise ProviderError("yt-dlp: файл не создан")
@@ -5841,6 +6303,20 @@ def _ytdlp_download(url: str, dst: Path) -> None:
     raise ProviderError(f"yt-dlp: не удалось скачать ({last_err})")
 
 
+def _youtube_video_id(value) -> str:
+    text = str(value or "").strip()
+    if _YOUTUBE_ID_RE.fullmatch(text):
+        return text
+    if ":" in text and "/" not in text:
+        _, native = _split_key(text)
+        if _YOUTUBE_ID_RE.fullmatch(native):
+            return native
+    match = re.search(
+        r"(?:[?&]v=|youtu\.be/|/shorts/|/embed/)([A-Za-z0-9_-]{11})", text,
+    )
+    return match.group(1) if match else ""
+
+
 def _download_sync(track: dict, dst: Path, refresh: bool = False) -> None:
     """Один проход скачивания с логом длительности resolve/transfer и причин сбоя."""
     total_started = time.monotonic()
@@ -5861,8 +6337,33 @@ def _download_sync(track: dict, dst: Path, refresh: bool = False) -> None:
             raise MusicError("нет ссылки на поток")
         t_started = time.monotonic()
         if track.get("provider") == "youtube":
-            mode = "ytdlp"
-            _ytdlp_download(url, dst)
+            video_id = (
+                _youtube_video_id(track.get("id"))
+                or _youtube_video_id(_split_key(str(track.get("key") or ""))[1])
+                or _youtube_video_id(url)
+            )
+            invidious = _get_invidious_client()
+            if video_id and callable(getattr(invidious, "download_audio", None)):
+                mode = "invidious"
+                try:
+                    invidious.download_audio(video_id, dst, force=bool(refresh))
+                except Exception as inv_exc:
+                    log.info(
+                        "invidious download failed track=%s: %s; fallback yt-dlp",
+                        label, inv_exc,
+                    )
+                    dst.unlink(missing_ok=True)
+                    mode = "ytdlp"
+                    if shutil.which(YTDLP_BIN) is None:
+                        raise inv_exc
+                    _ytdlp_download(url, dst)
+                else:
+                    # Не конвертируем через ffmpeg: на нагруженном хосте это
+                    # занимает минуты. Отдаём m4a/webm напрямую, теги — mutagen.
+                    pass
+            else:
+                mode = "ytdlp"
+                _ytdlp_download(url, dst)
         else:
             is_vk = track.get("provider") == "vk"
             ext = str(track.get("ext") or "").lower()
@@ -5943,7 +6444,7 @@ def _cover_sync(track: dict, size: str = "480x480", timeout: float = 20) -> byte
     return _to_jpeg(resp.content)
 
 
-async def download_track(track: dict, dst: Path) -> None:
+async def download_track(track: dict, dst: Path) -> Path:
     """Сначала исходный URL, затем (если не таймаут) refresh, затем проверенный Dydki."""
     dst.parent.mkdir(parents=True, exist_ok=True)
     started = time.monotonic()
@@ -5958,11 +6459,12 @@ async def download_track(track: dict, dst: Path) -> None:
         try:
             await asyncio.to_thread(_download_sync, track, dst, refresh)
             if dst.exists() and dst.stat().st_size > 1024:
+                actual = _ensure_downloaded_extension(dst)
                 log.info(
                     "download done track=%s provider=%s source=selected refresh=%s elapsed=%.2fs",
                     label, provider_name, int(refresh), time.monotonic() - started,
                 )
-                return
+                return actual
             raise RuntimeError("пустой файл после скачивания")
         except Exception as e:
             last_error = e
@@ -5991,12 +6493,13 @@ async def download_track(track: dict, dst: Path) -> None:
         try:
             await asyncio.to_thread(_download_sync, alt, dst)
             if dst.exists() and dst.stat().st_size > 1024:
+                actual = _ensure_downloaded_extension(dst)
                 log.info(
                     "download done track=%s provider=%s source=dydki_fallback lookup=%.2fs transfer=%.2fs total=%.2fs",
                     label, provider_name, time.monotonic() - alt_lookup_started,
                     time.monotonic() - alt_started, time.monotonic() - started,
                 )
-                return
+                return actual
             raise RuntimeError("пустой альтернативный файл")
         except Exception as e:
             last_error = e
@@ -6125,13 +6628,17 @@ async def send_track_audio(bot: Bot, chat_id: int, row: dict, track=None, reply_
         )
         if isinstance(download_result, BaseException):
             raise download_result
+        actual_path = download_result if isinstance(download_result, Path) else audio_path
+        if not actual_path.exists():
+            actual_path = audio_path
+        ext = actual_path.suffix.lstrip(".") or "mp3"
         thumb = None if isinstance(thumb_result, BaseException) else thumb_result
-        if audio_path.stat().st_size > BOT_API_MAX:
+        if actual_path.stat().st_size > BOT_API_MAX:
             log.warning("трек id=%s больше 50 МБ", row["id"])
             return False
         msg = await bot.send_audio(
             chat_id=chat_id,
-            audio=FSInputFile(audio_path, filename=f"{name}.mp3"),
+            audio=FSInputFile(actual_path, filename=f"{name}.{ext}"),
             thumbnail=FSInputFile(thumb) if thumb else None,
             title=row.get("title") or "?",
             performer=row.get("artist") or "?",
@@ -6249,7 +6756,8 @@ def _ascii_filename(name: str) -> str:
     value = re.sub(r"\s+", " ", value).strip()
     if not value:
         value = "track"
-    if not value.lower().endswith(".mp3"):
+    suffix = Path(value).suffix.lower()
+    if suffix not in (".mp3", ".m4a", ".webm"):
         value += ".mp3"
     return value[:180]
 
@@ -6259,9 +6767,10 @@ def _display_title(row: dict, track: dict | None) -> str:
     return title or "?"
 
 
-def _download_filename(row: dict, track: dict) -> str:
+def _download_filename(row: dict, track: dict, ext: str = "mp3") -> str:
     artist = row.get("artist") or artists_of(track)
-    return safe_name(f"{artist} - {_display_title(row, track)}") + ".mp3"
+    ext = str(ext or "mp3").lstrip(".")
+    return safe_name(f"{artist} - {_display_title(row, track)}") + f".{ext}"
 
 
 def tag_mp3(path: Path, row: dict, track: dict) -> None:
@@ -6291,6 +6800,49 @@ def tag_mp3(path: Path, row: dict, track: dict) -> None:
         tags.add(APIC(encoding=3, mime=_cover_mime(cover), type=3, desc="Cover", data=cover))
 
     tags.save(str(path), v2_version=3, padding=lambda info: 2048)
+
+
+def tag_m4a(path: Path, row: dict, track: dict) -> None:
+    """Вшивает название, артиста, альбом и обложку в M4A (без ffmpeg)."""
+    try:
+        from mutagen.mp4 import MP4, MP4Cover
+    except Exception:
+        return
+    try:
+        audio = MP4(str(path))
+        if audio.tags is None:
+            audio.add_tags()
+        title = _display_title(row, track)
+        artist = row.get("artist") or artists_of(track)
+        audio.tags["\xa9nam"] = [str(title)]
+        audio.tags["\xa9ART"] = [str(artist)]
+        audio.tags["aART"] = [str(artist)]
+        if track.get("album"):
+            audio.tags["\xa9alb"] = [str(track["album"])]
+        if track.get("year"):
+            audio.tags["\xa9day"] = [str(track["year"])]
+        if track.get("genre"):
+            audio.tags["\xa9gen"] = [str(track["genre"])]
+        try:
+            cover = _cover_sync(track, "640x640", timeout=6)
+        except Exception as e:
+            log.info("cover for m4a tags failed: %s", e)
+            cover = None
+        if cover and len(cover) <= 4 * 1024 * 1024:
+            fmt = MP4Cover.FORMAT_PNG if cover.startswith(b"\x89PNG") else MP4Cover.FORMAT_JPEG
+            audio.tags["covr"] = [MP4Cover(cover, imageformat=fmt)]
+        audio.save()
+    except Exception as e:
+        log.info("m4a tag failed: %s", e)
+
+
+def tag_audio(path: Path, row: dict, track: dict) -> None:
+    """Тегирует MP3/M4A; для остальных контейнеров просто пропускает теги."""
+    kind = _audio_kind(path)
+    if kind == "m4a":
+        tag_m4a(path, row, track)
+    elif kind == "mp3":
+        tag_mp3(path, row, track)
 
 
 # ====================== WEBAPP AUTH ======================
@@ -6704,7 +7256,7 @@ async def web_suggest(request: web.Request) -> web.Response:
     if cached is not None:
         return web.json_response(cached)
     items: list[str] = []
-    order = ("ytmusic", "verome", "invidious")
+    order = ("youtube_web", "ytmusic", "verome", "invidious")
     candidates = [PROVIDERS.get(k) for k in order]
     candidates += [c for c in PROVIDERS.values() if c not in candidates]
     for client in candidates:
@@ -7300,13 +7852,28 @@ def _stream_cache_if_ready(row_id: int) -> Path | None:
     return None
 
 
-def _store_stream_cache(src: Path, row_id: int) -> None:
-    """Атомарно сохраняет полный MP3 в кэш стримов."""
+def _stream_cache_any(row_id: int) -> tuple[Path, str] | None:
+    """Любой готовый кэш стрима: mp3/m4a/webm -> (путь, расширение)."""
+    for ext in ("mp3", "m4a", "webm"):
+        cache_path = STREAM_CACHE_DIR / f"{row_id}.{ext}"
+        try:
+            if cache_path.is_file() and cache_path.stat().st_size > 1024:
+                return cache_path, ext
+        except OSError:
+            continue
+    return None
+
+
+def _store_stream_cache(src: Path, row_id: int, ext: str = "mp3") -> None:
+    """Атомарно сохраняет полный аудиофайл в кэш стримов."""
     try:
         if not src.is_file() or src.stat().st_size <= 1024:
             return
+        ext = str(ext or "mp3").lstrip(".").lower()
+        if ext not in ("mp3", "m4a", "webm"):
+            ext = "mp3"
         STREAM_CACHE_DIR.mkdir(parents=True, exist_ok=True)
-        target = STREAM_CACHE_DIR / f"{row_id}.mp3"
+        target = STREAM_CACHE_DIR / f"{row_id}.{ext}"
         tmp_path = None
         try:
             with tempfile.NamedTemporaryFile(
@@ -7352,13 +7919,16 @@ async def web_prepare(request: web.Request) -> web.Response:
     prepared = False
     prepare_started = time.monotonic()
     try:
-        cache_src = _stream_cache_if_ready(row_id)
+        cache_hit = _stream_cache_any(row_id)
+        cache_src = cache_hit[0] if cache_hit else None
+        cache_ext = cache_hit[1] if cache_hit else "mp3"
         track = await fetch_track_obj(row, fast=bool(cache_src))
         if track is None:
             track = _row_fallback_track(row) if cache_src is not None else None
         if track is None:
             return _json_error("Трек недоступен.", 404)
         if cache_src is not None:
+            path = DOWNLOAD_DIR / f"{token}.{cache_ext}"
             copy_started = time.monotonic()
             await asyncio.to_thread(shutil.copyfile, cache_src, path)
             log.info(
@@ -7366,13 +7936,17 @@ async def web_prepare(request: web.Request) -> web.Response:
                 row_id, path.stat().st_size, time.monotonic() - copy_started,
             )
         else:
-            await download_track(track, path)
-            await asyncio.to_thread(_store_stream_cache, path, row_id)
+            actual = await download_track(track, path)
+            if isinstance(actual, Path):
+                path = actual
+            ext = path.suffix.lstrip(".") or "mp3"
+            await asyncio.to_thread(_store_stream_cache, path, row_id, ext)
         if not path.exists() or path.stat().st_size <= 1024:
             raise RuntimeError("пустой файл")
         tag_started = time.monotonic()
-        await asyncio.to_thread(tag_mp3, path, row, track)
-        filename = _download_filename(row, track)
+        await asyncio.to_thread(tag_audio, path, row, track)
+        ext = path.suffix.lstrip(".") or "mp3"
+        filename = _download_filename(row, track, ext)
         try:
             os.chmod(path, 0o600)
         except OSError:
@@ -7381,6 +7955,7 @@ async def web_prepare(request: web.Request) -> web.Response:
             "filename": filename,
             "title": _display_title(row, track),
             "artist": row.get("artist") or artists_of(track),
+            "ext": ext,
             "ts": time.time(),
         }
         log.info(
@@ -7433,6 +8008,7 @@ async def _stream_youtube_growing(request, track, row_id, cache_path):
     ]
     proc = await asyncio.create_subprocess_exec(
         *cmd, stdout=asyncio.subprocess.DEVNULL, stderr=asyncio.subprocess.DEVNULL,
+        start_new_session=True,
     )
     final_path: Path | None = None
     part: Path | None = None
@@ -7490,10 +8066,18 @@ async def _stream_youtube_growing(request, track, row_id, cache_path):
     finally:
         if proc.returncode is None:
             try:
-                proc.kill()
+                os.killpg(proc.pid, signal.SIGKILL)
             except ProcessLookupError:
                 pass
-            await proc.wait()
+            except Exception:
+                try:
+                    proc.kill()
+                except ProcessLookupError:
+                    pass
+            try:
+                await asyncio.wait_for(proc.wait(), timeout=3)
+            except Exception:
+                pass
         try:
             if final_path is not None and proc.returncode == 0:
                 files = [f for f in tmpdir.glob("a.*") if not f.name.endswith(".part")]
@@ -7513,6 +8097,113 @@ def _next_stream_chunk(iterator):
         return next(iterator)
     except StopIteration:
         return None
+
+
+async def _proxy_stream_response(
+    request, upstream, *, row_id: int, cache_target: Path | None,
+    full_request: bool, ctype_fallback: str = "audio/mpeg",
+):
+    """Проксирует открытый аудио-поток (Range) и при full-запросе кэширует файл."""
+    temp_path: Path | None = None
+    temp_file = None
+    try:
+        ctype = (upstream.headers.get("Content-Type") or "").lower()
+        if "audio" not in ctype and "video/mp4" not in ctype:
+            ctype = ctype_fallback
+        if "webm" in ctype:
+            ctype = "audio/webm"
+        elif "mp4" in ctype or "m4a" in ctype:
+            ctype = "audio/mp4"
+        content_range = upstream.headers.get("Content-Range") or ""
+        complete_range = False
+        range_total: int | None = None
+        if content_range:
+            match = re.match(r"bytes\s+(\d+)-(\d+)/(\d+)", content_range.strip())
+            if match:
+                r_start, r_end, r_total = (
+                    int(match.group(1)), int(match.group(2)), int(match.group(3)),
+                )
+                if r_start == 0 and r_total > 0 and r_end == r_total - 1:
+                    complete_range = True
+                    range_total = r_total
+        cacheable = bool(
+            cache_target is not None and full_request and (
+                (upstream.status_code == 200 and not content_range)
+                or (upstream.status_code == 206 and complete_range)
+            )
+        )
+        upstream_length = upstream.headers.get("Content-Length")
+        try:
+            expected_length = int(upstream_length) if upstream_length else None
+        except (TypeError, ValueError):
+            expected_length = None
+        if complete_range:
+            expected_length = range_total
+        headers = {
+            "Content-Type": ctype,
+            "Accept-Ranges": "bytes",
+            "Cache-Control": "private, max-age=86400" if cacheable else "private, max-age=3600",
+            "X-Content-Type-Options": "nosniff",
+        }
+        for name in ("Content-Length", "Content-Range"):
+            value = upstream.headers.get(name)
+            if value:
+                headers[name] = value
+
+        if cacheable and cache_target is not None and not cache_target.exists():
+            try:
+                STREAM_CACHE_DIR.mkdir(parents=True, exist_ok=True)
+                temp_file = tempfile.NamedTemporaryFile(
+                    prefix=f"{row_id}.", suffix=".part",
+                    dir=STREAM_CACHE_DIR, delete=False,
+                )
+                temp_path = Path(temp_file.name)
+            except OSError:
+                temp_file = None
+                temp_path = None
+
+        response = web.StreamResponse(status=upstream.status_code, headers=headers)
+        try:
+            await response.prepare(request)
+            chunk_iterator = iter(upstream.iter_content(256 * 1024))
+            while True:
+                chunk = await asyncio.to_thread(_next_stream_chunk, chunk_iterator)
+                if chunk is None:
+                    break
+                if not chunk:
+                    continue
+                if temp_file is not None:
+                    temp_file.write(chunk)
+                await response.write(chunk)
+            await response.write_eof()
+            if temp_file is not None:
+                temp_file.close()
+                temp_file = None
+                if temp_path is not None and temp_path.stat().st_size > 1024:
+                    actual_length = temp_path.stat().st_size
+                    if expected_length is None or actual_length == expected_length:
+                        if cache_target is not None:
+                            os.replace(temp_path, cache_target)
+                        temp_path = None
+                    else:
+                        log.warning(
+                            "Mini App: incomplete stream cache id=%s expected=%s actual=%s",
+                            row_id, expected_length, actual_length,
+                        )
+        except (ConnectionResetError, BrokenPipeError):
+            pass
+        finally:
+            upstream.close()
+            if temp_file is not None:
+                temp_file.close()
+            if temp_path is not None:
+                _secure_delete(temp_path)
+        return response
+    finally:
+        try:
+            upstream.close()
+        except Exception:
+            pass
 
 
 async def web_stream(request: web.Request) -> web.StreamResponse:
@@ -7568,12 +8259,20 @@ async def web_stream(request: web.Request) -> web.StreamResponse:
         client = PROVIDERS.get(provider)
         url = str(track.get("download_url") or track.get("stream_url") or "")
         if provider == "youtube":
-            # YouTube: стримим через yt-dlp без конвертации (m4a/webm), кэшируем файл.
+            # YouTube: играем готовое аудио (m4a/webm) через Invidious-прокси,
+            # без yt-dlp/ffmpeg в критическом пути воспроизведения.
             m4a_path = STREAM_CACHE_DIR / f"{row_id}.m4a"
             webm_path = STREAM_CACHE_DIR / f"{row_id}.webm"
             for cached_path, cached_type in ((m4a_path, "audio/mp4"), (webm_path, "audio/webm")):
                 try:
                     if cached_path.is_file() and cached_path.stat().st_size > 1024:
+                        if full_request:
+                            try:
+                                await asyncio.to_thread(
+                                    _record_listen, int(session.get("id")), track,
+                                )
+                            except (TypeError, ValueError):
+                                pass
                         return web.FileResponse(cached_path, headers={
                             "Content-Type": cached_type,
                             "Accept-Ranges": "bytes",
@@ -7582,29 +8281,45 @@ async def web_stream(request: web.Request) -> web.StreamResponse:
                         })
                 except OSError:
                     pass
-            try:
-                return await _stream_youtube_growing(request, track, row_id, cache_path)
-            except asyncio.CancelledError:
-                raise
-            except Exception:
-                log.exception("youtube growing stream failed (id=%s), fallback", row_id)
-            try:
-                await download_track(track, cache_path)
-            except Exception:
-                log.exception("youtube prepare failed (id=%s)", row_id)
+            video_id = (
+                _youtube_video_id(track.get("id"))
+                or _youtube_video_id(
+                    _split_key(str(row.get("track_id") or track.get("key") or ""))[1]
+                )
+                or _youtube_video_id(str(track.get("download_url") or ""))
+            )
+            if not video_id:
                 return web.Response(status=404, text="Not found")
-            if not (cache_path.is_file() and cache_path.stat().st_size > 1024):
+            invidious = _get_invidious_client()
+            open_audio = getattr(invidious, "open_audio", None)
+            if not callable(open_audio):
                 return web.Response(status=404, text="Not found")
+            upstream_range = None if full_request else range_header
             try:
-                await asyncio.to_thread(_record_listen, int(session.get("id")), track)
-            except (TypeError, ValueError):
-                pass
-            return web.FileResponse(cache_path, headers={
-                "Content-Type": "audio/mpeg",
-                "Accept-Ranges": "bytes",
-                "Cache-Control": "private, max-age=86400",
-                "X-Content-Type-Options": "nosniff",
-            })
+                upstream = await asyncio.to_thread(open_audio, video_id, upstream_range)
+            except Exception:
+                log.exception("youtube invidious stream failed (id=%s)", row_id)
+                return web.Response(status=404, text="Not found")
+            if full_request:
+                try:
+                    await asyncio.to_thread(
+                        _record_listen, int(session.get("id")), track,
+                    )
+                except (TypeError, ValueError):
+                    pass
+            upstream_ctype = (upstream.headers.get("Content-Type") or "").lower()
+            if "webm" in upstream_ctype:
+                cache_target, ctype_fallback = webm_path, "audio/webm"
+            else:
+                cache_target, ctype_fallback = m4a_path, "audio/mp4"
+            log.info(
+                "Mini App: stream id=%s provider=youtube invidious (full=%s ctype=%s)",
+                row_id, int(full_request), ctype_fallback,
+            )
+            return await _proxy_stream_response(
+                request, upstream, row_id=row_id, cache_target=cache_target,
+                full_request=full_request, ctype_fallback=ctype_fallback,
+            )
         resolve = getattr(client, "resolve_stream", None)
         if provider in {"yandex", "vk"} and resolve is not None:
             try:
@@ -7650,93 +8365,10 @@ async def web_stream(request: web.Request) -> web.StreamResponse:
             url = fresh_url
             upstream = await asyncio.to_thread(open_audio, url, upstream_range)
         log.info("Mini App: stream id=%s provider=%s (proxy full=%s)", row_id, provider, int(full_request))
-        ctype = (upstream.headers.get("Content-Type") or "").lower()
-        if "audio" not in ctype:
-            ctype = "audio/mpeg"
-        content_range = upstream.headers.get("Content-Range") or ""
-        complete_range = False
-        range_total: int | None = None
-        if content_range:
-            match = re.match(r"bytes\s+(\d+)-(\d+)/(\d+)", content_range.strip())
-            if match:
-                r_start, r_end, r_total = (int(match.group(1)), int(match.group(2)), int(match.group(3)))
-                if r_start == 0 and r_total > 0 and r_end == r_total - 1:
-                    complete_range = True
-                    range_total = r_total
-        cacheable = bool(
-            full_request and (
-                (upstream.status_code == 200 and not content_range)
-                or (upstream.status_code == 206 and complete_range)
-            )
+        return await _proxy_stream_response(
+            request, upstream, row_id=row_id, cache_target=cache_path,
+            full_request=full_request, ctype_fallback="audio/mpeg",
         )
-        upstream_length = upstream.headers.get("Content-Length")
-        try:
-            expected_length = int(upstream_length) if upstream_length else None
-        except (TypeError, ValueError):
-            expected_length = None
-        if complete_range:
-            expected_length = range_total
-        headers = {
-            "Content-Type": ctype,
-            "Accept-Ranges": "bytes",
-            "Cache-Control": "private, max-age=86400" if cacheable else "private, max-age=3600",
-            "X-Content-Type-Options": "nosniff",
-        }
-        for name in ("Content-Length", "Content-Range"):
-            value = upstream.headers.get(name)
-            if value:
-                headers[name] = value
-
-        temp_path: Path | None = None
-        temp_file = None
-        if cacheable and not cache_path.exists():
-            try:
-                STREAM_CACHE_DIR.mkdir(parents=True, exist_ok=True)
-                temp_file = tempfile.NamedTemporaryFile(
-                    prefix=f"{row_id}.", suffix=".part",
-                    dir=STREAM_CACHE_DIR, delete=False,
-                )
-                temp_path = Path(temp_file.name)
-            except OSError:
-                temp_file = None
-                temp_path = None
-
-        response = web.StreamResponse(status=upstream.status_code, headers=headers)
-        try:
-            await response.prepare(request)
-            chunk_iterator = iter(upstream.iter_content(256 * 1024))
-            while True:
-                chunk = await asyncio.to_thread(_next_stream_chunk, chunk_iterator)
-                if chunk is None:
-                    break
-                if not chunk:
-                    continue
-                if temp_file is not None:
-                    temp_file.write(chunk)
-                await response.write(chunk)
-            await response.write_eof()
-            if temp_file is not None:
-                temp_file.close()
-                temp_file = None
-                if temp_path is not None and temp_path.stat().st_size > 1024:
-                    actual_length = temp_path.stat().st_size
-                    if expected_length is None or actual_length == expected_length:
-                        os.replace(temp_path, cache_path)
-                        temp_path = None
-                    else:
-                        log.warning(
-                            "Mini App: incomplete stream cache id=%s expected=%s actual=%s",
-                            row_id, expected_length, actual_length,
-                        )
-        except (ConnectionResetError, BrokenPipeError):
-            pass
-        finally:
-            upstream.close()
-            if temp_file is not None:
-                temp_file.close()
-            if temp_path is not None:
-                _secure_delete(temp_path)
-        return response
     except asyncio.CancelledError:
         raise
     except Exception:
@@ -7813,7 +8445,9 @@ async def web_share(request: web.Request) -> web.Response:
     row = track_row_by_id(row_id)
     if row is None:
         return _json_error("Трек не найден.", 404)
-    cache_src = _stream_cache_if_ready(row_id)
+    cache_hit = _stream_cache_any(row_id)
+    cache_src = cache_hit[0] if cache_hit else None
+    cache_ext = cache_hit[1] if cache_hit else "mp3"
     track = await fetch_track_obj(row, fast=bool(cache_src))
     if track is None:
         track = _row_fallback_track(row) if cache_src is not None else None
@@ -7824,20 +8458,26 @@ async def web_share(request: web.Request) -> web.Response:
     path = DOWNLOAD_DIR / f"{token}.mp3"
     try:
         if cache_src is not None:
+            path = DOWNLOAD_DIR / f"{token}.{cache_ext}"
             await asyncio.to_thread(shutil.copyfile, cache_src, path)
             log.info("Mini App: share reused stream cache id=%s", row_id)
         else:
-            await download_track(track, path)
-            await asyncio.to_thread(_store_stream_cache, path, row_id)
+            actual = await download_track(track, path)
+            if isinstance(actual, Path):
+                path = actual
+            ext = path.suffix.lstrip(".") or "mp3"
+            await asyncio.to_thread(_store_stream_cache, path, row_id, ext)
         if not path.exists() or path.stat().st_size <= 1024:
             raise RuntimeError("пустой файл")
-        await asyncio.to_thread(tag_mp3, path, row, track)
-        filename = _download_filename(row, track)
+        await asyncio.to_thread(tag_audio, path, row, track)
+        ext = path.suffix.lstrip(".") or "mp3"
+        filename = _download_filename(row, track, ext)
         title = _display_title(row, track)
         artist = row.get("artist") or artists_of(track)
         duration = int((row.get("duration_ms") or track.get("duration_ms") or 0) // 1000)
         DOWNLOAD_META[token] = {
-            "filename": filename, "title": title, "artist": artist, "ts": time.time(),
+            "filename": filename, "title": title, "artist": artist,
+            "ext": ext, "ts": time.time(),
             "expires": time.time() + max(DOWNLOAD_TTL, SHARE_TTL),
         }
         try:
@@ -7912,17 +8552,33 @@ async def web_share(request: web.Request) -> web.Response:
         return _json_error("Не удалось подготовить трек. Попробуйте другой.", 502)
 
 
+def _download_file_path(token: str) -> Path | None:
+    meta = DOWNLOAD_META.get(token) or {}
+    ext = str(meta.get("ext") or "").lstrip(".").lower()
+    candidates = [ext] if ext in ("mp3", "m4a", "webm") else []
+    candidates = list(dict.fromkeys([*candidates, "mp3", "m4a", "webm"]))
+    for item in candidates:
+        path = DOWNLOAD_DIR / f"{token}.{item}"
+        try:
+            if path.is_file():
+                return path
+        except OSError:
+            continue
+    return None
+
+
 async def web_pub_file(request: web.Request) -> web.StreamResponse:
     """Публичная выдача подготовленного файла для Telegram (по токену, без удаления)."""
     token = request.match_info.get("token", "")
     if not _TOKEN_RE.fullmatch(token):
         return web.Response(status=404, text="Not found")
-    path = DOWNLOAD_DIR / f"{token}.mp3"
-    if not path.is_file():
+    path = _download_file_path(token)
+    if path is None:
         return web.Response(status=404, text="Not found")
     size = path.stat().st_size
     meta = DOWNLOAD_META.get(token) or {}
-    filename = meta.get("filename") or "track.mp3"
+    default_name = f"track{path.suffix}"
+    filename = meta.get("filename") or default_name
     ascii_name = _ascii_filename(filename)
     start, end, status = 0, size - 1, 200
     range_header = request.headers.get("Range")
@@ -7933,7 +8589,7 @@ async def web_pub_file(request: web.Request) -> web.StreamResponse:
         start, end = parsed
         status = 206
     headers = {
-        "Content-Type": "audio/mpeg",
+        "Content-Type": _download_content_type(path),
         "Content-Disposition": f"inline; filename=\"{ascii_name}\"",
         "Content-Length": str(end - start + 1),
         "Accept-Ranges": "bytes",
@@ -7969,15 +8625,16 @@ async def web_file(request: web.Request) -> web.StreamResponse:
     token = request.match_info.get("token", "")
     if not _TOKEN_RE.fullmatch(token):
         return web.Response(status=404, text="Файл удалён")
-    path = DOWNLOAD_DIR / f"{token}.mp3"
-    if not path.is_file():
+    path = _download_file_path(token)
+    if path is None:
         return web.Response(status=404, text="Файл удалён")
     if token in DOWNLOADS_IN_FLIGHT:
         return web.Response(status=409, text="Файл уже загружается")
 
     size = path.stat().st_size
     meta = DOWNLOAD_META.get(token) or {}
-    filename = meta.get("filename") or "track.mp3"
+    default_name = f"track{path.suffix}"
+    filename = meta.get("filename") or default_name
     ascii_name = _ascii_filename(filename)
 
     start, end, status = 0, size - 1, 200
@@ -7990,7 +8647,7 @@ async def web_file(request: web.Request) -> web.StreamResponse:
         status = 206
 
     headers = {
-        "Content-Type": "audio/mpeg",
+        "Content-Type": _download_content_type(path),
         "Content-Disposition": f"attachment; filename=\"{ascii_name}\"; filename*=UTF-8''{quote(filename)}",
         "Content-Length": str(end - start + 1),
         "Accept-Ranges": "bytes",
@@ -8029,15 +8686,16 @@ async def web_file_status(request: web.Request) -> web.Response:
     token = request.match_info.get("token", "")
     if not _TOKEN_RE.fullmatch(token):
         return web.json_response({"exists": False}, status=404)
-    return web.json_response({"exists": (DOWNLOAD_DIR / f"{token}.mp3").is_file()})
+    return web.json_response({"exists": _download_file_path(token) is not None})
 
 
 async def web_file_cancel(request: web.Request) -> web.Response:
     token = request.match_info.get("token", "")
     if not _TOKEN_RE.fullmatch(token) or token in DOWNLOADS_IN_FLIGHT:
         return _json_error("Файл уже удалён или загружается.", 409)
-    path = DOWNLOAD_DIR / f"{token}.mp3"
-    _secure_delete(path)
+    path = _download_file_path(token)
+    if path is not None:
+        _secure_delete(path)
     DOWNLOAD_META.pop(token, None)
     return web.json_response({"ok": True})
 
