@@ -230,7 +230,14 @@ async function api(path, { method = 'GET', body, signal, timeoutMs = 0 } = {}) {
   try {
     res = await fetch(path, init);
   } catch (err) {
-    if (err && err.name === 'AbortError') throw new ApiError(timeoutMs ? 'Операция занимает больше времени. Попробуй ещё раз.' : 'Запрос отменён', 408);
+    if (err && err.name === 'AbortError') {
+      if (timeoutMs && controller && controller.signal.aborted) {
+        throw new ApiError('Операция занимает больше времени. Попробуй ещё раз.', 408);
+      }
+      // Отмена вызывающим кодом (например, новый поиск при вводе) — это не
+      // ошибка сети и не повод показывать пользователю «Запрос отменён».
+      throw err;
+    }
     throw new ApiError('Нет соединения', 0);
   } finally {
     if (timeoutId) window.clearTimeout(timeoutId);
@@ -1022,6 +1029,7 @@ async function performSearch(query, { remember = true } = {}) {
     syncPlayingRows();
   } catch (err) {
     if (err && err.name === 'AbortError') return;
+    if (controller !== state.searchController || controller.signal.aborted) return;
     if (results) { results.hidden = true; results.innerHTML = ''; }
     if (empty) {
       empty.hidden = false;
@@ -2109,12 +2117,11 @@ async function checkHealth() {
     if (val) val.textContent = ok ? 'OK' : 'Сбой';
     if (label) {
       const names = {
-        yandex: 'Yandex Music', vk: 'VK', audius: 'Audius',
-        archive: 'Internet Archive', musicbrainz: 'MusicBrainz',
-        lastfm: 'Last.fm', discogs: 'Discogs', youtube: 'YouTube',
+        ytmusic: 'ytmusicapi', newpipe: 'NewPipe', youtubejs: 'YouTube.js',
+        verome: 'Verome API', invidious: 'Invidious', youtube: 'YouTube',
       };
       const list = Array.isArray(r && r.providers) ? r.providers : [];
-      const active = ['yandex', 'vk', 'audius', 'archive', 'musicbrainz']
+      const active = ['ytmusic', 'newpipe', 'youtubejs', 'verome', 'invidious']
         .filter((key) => list.includes(key))
         .map((key) => names[key] || key);
       label.textContent = ok ? (active.join(', ') || 'Источники доступны') : 'Источники недоступны';
@@ -2174,7 +2181,7 @@ function openAbout() {
   haptic();
   openSheet('О MP3ier',
     '<div class="about-card"><img src="assets/bot-logo.png" alt="" width="72" height="72"><b>MP3ier</b><span>Версия 9 · музыка из открытых источников</span></div>' +
-    '<div class="empty-state"><div class="duck" data-duck="vote"></div><h3>Спасибо, что слушаешь</h3><p>Музыка из VK и других источников. Собирай плейлисты и делись треками.</p></div>'
+    '<div class="empty-state"><div class="duck" data-duck="vote"></div><h3>Спасибо, что слушаешь</h3><p>Музыка с YouTube через открытые поисковые источники. Собирай плейлисты и делись треками.</p></div>'
   );
   mountDucks($('sheetBody'));
 }
@@ -2366,7 +2373,7 @@ function onSearchInput(event) {
   if ($('searchClear')) $('searchClear').hidden = !value;
   clearTimeout(state.searchTimer);
   if (!value) { resetSearch(); return; }
-  state.searchTimer = setTimeout(() => performSearch(value), 110);
+  state.searchTimer = setTimeout(() => performSearch(value), 180);
 }
 
 function onSeek(event) {
@@ -2378,28 +2385,85 @@ function onSeek(event) {
 }
 
 
+function loadImageElement(blob) {
+  return new Promise((resolve, reject) => {
+    const url = URL.createObjectURL(blob);
+    const img = new Image();
+    img.onload = () => { URL.revokeObjectURL(url); resolve(img); };
+    img.onerror = () => { URL.revokeObjectURL(url); reject(new Error('Не удалось прочитать изображение')); };
+    img.src = url;
+  });
+}
+
+async function compressCoverImage(file) {
+  const allowed = ['image/jpeg', 'image/png', 'image/webp'];
+  const extOk = /\.(jpe?g|png|webp)$/i.test(file.name || '');
+  if (!allowed.includes(file.type) && !extOk) {
+    throw new Error('Выбери JPEG, PNG или WebP');
+  }
+  if (file.size > 30 * 1024 * 1024) {
+    throw new Error('Файл слишком большой. Максимум 30 МБ');
+  }
+  let source = null;
+  try {
+    if (window.createImageBitmap) {
+      source = await createImageBitmap(file);
+    } else {
+      source = await loadImageElement(file);
+    }
+    const width = source.width || source.naturalWidth || 0;
+    const height = source.height || source.naturalHeight || 0;
+    if (!width || !height) throw new Error('Не удалось прочитать изображение');
+    if (Math.min(width, height) < 64) throw new Error('Картинка слишком маленькая (минимум 64×64)');
+    const maxSide = 1600;
+    const scale = Math.min(1, maxSide / Math.max(width, height));
+    const outW = Math.max(1, Math.round(width * scale));
+    const outH = Math.max(1, Math.round(height * scale));
+    const canvas = document.createElement('canvas');
+    canvas.width = outW;
+    canvas.height = outH;
+    const ctx = canvas.getContext('2d');
+    if (!ctx) throw new Error('Не удалось обработать изображение');
+    ctx.fillStyle = '#111';
+    ctx.fillRect(0, 0, outW, outH);
+    ctx.drawImage(source, 0, 0, outW, outH);
+    const blob = await new Promise((resolve) => canvas.toBlob(resolve, 'image/jpeg', 0.86));
+    if (!blob) throw new Error('Не удалось сжать изображение');
+    return blob;
+  } catch (error) {
+    if (file.size <= 8 * 1024 * 1024) return file;
+    throw error;
+  } finally {
+    if (source && typeof source.close === 'function') {
+      try { source.close(); } catch {}
+    }
+  }
+}
+
 document.addEventListener('change', async (event) => {
   const input = event.target;
   if (!input || input.id !== 'playlistCoverInput') return;
   const file = input.files && input.files[0];
   if (!file) return;
-  const allowed = ['image/jpeg', 'image/png', 'image/webp'];
-  if (!allowed.includes(file.type) || file.size > 8 * 1024 * 1024) {
-    toast('Выбери JPEG, PNG или WebP до 8 МБ');
-    input.value = '';
-    return;
-  }
   const playlist = (state.me?.playlists || []).find((p) => String(p.id) === String(state.libPlaylist));
   if (!playlist) { toast('Плейлист не найден'); input.value = ''; return; }
-  const form = new FormData();
-  form.append('playlist', String(playlist.id));
-  form.append('file', file, 'cover');
-  toast('Проверяем и загружаем обложку…');
+  toast('Готовим обложку…');
   try {
+    const prepared = await compressCoverImage(file);
+    if (prepared.size > 8 * 1024 * 1024) throw new Error('Файл слишком большой. Максимум 8 МБ');
+    const form = new FormData();
+    form.append('playlist', String(playlist.id));
+    form.append('file', prepared, 'cover.jpg');
+    toast('Загружаем обложку…');
     const response = await fetch('api/playlists/cover', {
       method: 'POST', credentials: 'include', body: form,
     });
-    const data = await response.json().catch(() => ({}));
+    let data = {};
+    try {
+      const type = response.headers.get('content-type') || '';
+      data = type.includes('json') ? await response.json() : {};
+    } catch { data = {}; }
+    if (response.status === 413) throw new Error('Файл слишком большой для загрузки. Выбери картинку меньше.');
     if (!response.ok) throw new Error(data.error || 'Не удалось загрузить обложку');
     playlist.cover = data.cover;
     renderLibrary();

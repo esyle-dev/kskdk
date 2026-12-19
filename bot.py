@@ -14,6 +14,7 @@
     file_id кэшируется, дальше в инлайне этот трек уже отдаётся сразу файлом.
 """
 
+import atexit
 import ast
 import asyncio
 import base64
@@ -26,6 +27,7 @@ import io
 import json
 import logging
 import os
+import queue
 import re
 import secrets
 import shutil
@@ -42,6 +44,15 @@ from urllib.parse import parse_qsl, quote, urljoin
 
 import requests
 from aiohttp import web
+
+try:
+    from PIL import Image, UnidentifiedImageError
+except Exception:  # Pillow необязателен для остальной части сервиса
+    Image = None
+
+    class UnidentifiedImageError(Exception):
+        pass
+
 from aiogram import Bot, Dispatcher, F
 from aiogram.client.default import DefaultBotProperties
 from aiogram.enums import ChatAction
@@ -439,11 +450,32 @@ def _wave_available(user_id: int) -> bool:
     return bool(_top_genres(user_id, 1))
 
 
+def _wave_search_clients() -> list[object]:
+    """Поисковые клиенты для волны в порядке приоритета (без playback-only)."""
+    order = ("ytmusic", "newpipe", "youtubejs", "invidious", "verome")
+    out: list[object] = []
+    for key in order:
+        client = PROVIDERS.get(key)
+        if client is not None and getattr(client, "search_enabled", True) is not False:
+            out.append(client)
+    if out:
+        return out
+    for client in PROVIDERS.values():
+        if getattr(client, "search_enabled", True) is not False and callable(getattr(client, "search", None)):
+            out.append(client)
+    return out
+
+
+def _wave_search_client():
+    clients = _wave_search_clients()
+    return clients[0] if clients else None
+
+
 def _user_wave(user_id: int, limit: int = 10) -> list[dict]:
     """Персональная волна: параллельные жанровые подборки с ранним выходом."""
     genres = _top_genres(user_id, 4)
-    client = PROVIDERS.get("yandex")
-    if not genres or client is None:
+    clients = _wave_search_clients()
+    if not genres or not clients:
         return []
 
     with db() as conn:
@@ -460,11 +492,18 @@ def _user_wave(user_id: int, limit: int = 10) -> list[dict]:
     }
 
     def fetch(genre: str) -> tuple[str, list[dict]]:
-        try:
-            return genre, client.wave_genre(genre, max(8, limit))
-        except Exception as exc:
-            log.info("Yandex genre wave %s failed: %s", genre, exc)
-            return genre, []
+        for client in clients:
+            try:
+                wave_fn = getattr(client, "wave_genre", None)
+                if callable(wave_fn):
+                    tracks = wave_fn(genre, max(8, limit))
+                else:
+                    tracks = client.search(genre, max(8, limit))
+                if tracks:
+                    return genre, tracks
+            except Exception as exc:
+                log.info("Wave genre %s via %s failed: %s", genre, getattr(client, "name", "?"), exc)
+        return genre, []
 
     buckets: dict[str, list[dict]] = {}
     started = time.monotonic()
@@ -528,7 +567,7 @@ def _user_wave(user_id: int, limit: int = 10) -> list[dict]:
                     genre, tracks = future.result()
                     buckets[genre] = tracks or []
                 except Exception as exc:
-                    log.info("Yandex wave worker failed: %s", exc)
+                    log.info("Wave worker failed: %s", exc)
             ready = build()
             # Достаточно треков для мгновенного старта — не ждём остальные жанры.
             if len(ready) >= min_ready:
@@ -3697,6 +3736,688 @@ class YouTubeClient:
         return track
 
 
+# ====================== YOUTUBE SEARCH PROVIDERS ======================
+# Все поисковые источники нормализуют треки к провайдеру "youtube"
+# (id = 11-символьный videoId). Воспроизведение/скачивание/шаринг идут
+# через YouTubeClient (yt-dlp), зарегистрированный только для playback.
+
+_YOUTUBE_ID_RE = re.compile(r"^[A-Za-z0-9_-]{11}$")
+
+
+def _duration_seconds(value) -> int:
+    if value is None or value == "":
+        return 0
+    if isinstance(value, (int, float)):
+        try:
+            return max(0, int(float(value)))
+        except (TypeError, ValueError):
+            return 0
+    text = str(value).strip().replace(",", ".")
+    if not text:
+        return 0
+    try:
+        if ":" in text:
+            total = 0.0
+            for part in text.split(":"):
+                total = total * 60 + float(part)
+            return max(0, int(total))
+        return max(0, int(float(text)))
+    except (TypeError, ValueError):
+        return 0
+
+
+def _youtube_normalize_track(
+    video_id,
+    title="",
+    artist="",
+    duration=0,
+    thumbnail="",
+    album=None,
+    year=None,
+    explicit_artist: bool = False,
+) -> dict | None:
+    video_id = str(video_id or "").strip()
+    if not _YOUTUBE_ID_RE.fullmatch(video_id):
+        return None
+    seconds = _duration_seconds(duration)
+    title = _clean_text(title or "?") or "?"
+    artist = _clean_text(artist or "")
+    if artist.lower().endswith(" - topic"):
+        artist = artist[:-8].strip()
+    if not explicit_artist and not artist:
+        parts = re.split(r"\s*[-–—]\s+", title, maxsplit=1)
+        if len(parts) == 2:
+            left, right = parts[0].strip(), parts[1].strip()
+            if (
+                left and right and len(left) <= 40
+                and not left.lower().startswith(("official", "audio", "music", "video"))
+            ):
+                artist, title = left, right
+    if not artist or artist.upper() == "NA":
+        artist = "YouTube Music"
+    thumb = str(thumbnail or "").strip()
+    if thumb.startswith("http://"):
+        thumb = "https://" + thumb[7:]
+    if thumb:
+        artwork = {"150x150": thumb, "480x480": thumb, "1000x1000": thumb}
+    else:
+        artwork = {
+            "150x150": f"https://i.ytimg.com/vi/{video_id}/default.jpg",
+            "480x480": f"https://i.ytimg.com/vi/{video_id}/hqdefault.jpg",
+            "1000x1000": f"https://i.ytimg.com/vi/{video_id}/maxresdefault.jpg",
+        }
+    watch = f"https://www.youtube.com/watch?v={video_id}"
+    track = _base_track("youtube", video_id)
+    track.update({
+        "title": title,
+        "artist": artist,
+        "album": _clean_text(album) if album else None,
+        "album_id": "",
+        "year": year,
+        "genre": None,
+        "duration_ms": seconds * 1000,
+        "artwork": artwork,
+        "stream_url": watch,
+        "download_url": watch,
+        "permalink": watch,
+        "playable": (seconds == 0 or seconds >= 45),
+        "preview": False,
+        "ext": "yt",
+    })
+    return track
+
+
+def _pick_thumbnail_url(value, prefer_large: bool = True) -> str:
+    best = ""
+    best_score = -1
+    if isinstance(value, str):
+        return value
+    if isinstance(value, dict):
+        if isinstance(value.get("url"), str):
+            return value["url"]
+        value = value.get("thumbnails") or []
+    if isinstance(value, list):
+        for item in value:
+            if isinstance(item, str):
+                url = item
+                score = 1
+            elif isinstance(item, dict):
+                url = str(item.get("url") or "")
+                score = int(item.get("width") or 0) * int(item.get("height") or 0)
+                if not score:
+                    score = len(item.get("url") or "")
+            else:
+                continue
+            if url and (score > best_score or not best):
+                best, best_score = url, score
+    return best
+
+
+class YTMusicClient:
+    """ytmusicapi: поиск песен через внутренний API YouTube Music."""
+
+    name = "ytmusic"
+
+    def __init__(self):
+        self._client = None
+        self._lock = threading.RLock()
+
+    def _get_client(self):
+        if self._client is None:
+            with self._lock:
+                if self._client is None:
+                    from ytmusicapi import YTMusic
+                    self._client = YTMusic()
+        return self._client
+
+    def warmup(self) -> None:
+        try:
+            self._get_client()
+        except Exception as exc:
+            log.info("ytmusicapi warmup failed: %s", exc)
+
+    @staticmethod
+    def _parse_items(raw_items, count: int) -> list[dict]:
+        out: list[dict] = []
+        for raw in raw_items or []:
+            if not isinstance(raw, dict):
+                continue
+            video_id = raw.get("videoId")
+            if not video_id:
+                continue
+            artists = []
+            for artist in raw.get("artists") or []:
+                if isinstance(artist, dict):
+                    name = _clean_text(artist.get("name") or "")
+                    if name:
+                        artists.append(name)
+                elif isinstance(artist, str):
+                    artists.append(_clean_text(artist))
+            artist = ", ".join(dict.fromkeys(artists))
+            duration = raw.get("duration_seconds")
+            if duration in (None, "", 0):
+                duration = raw.get("duration") or 0
+            thumb = _pick_thumbnail_url(raw.get("thumbnails") or raw.get("thumbnail"))
+            album_raw = raw.get("album")
+            album = album_raw.get("name") if isinstance(album_raw, dict) else (album_raw if isinstance(album_raw, str) else None)
+            year = raw.get("year")
+            track = _youtube_normalize_track(
+                video_id,
+                title=raw.get("title") or "",
+                artist=artist,
+                duration=duration,
+                thumbnail=thumb,
+                album=album,
+                year=year,
+                explicit_artist=bool(artist),
+            )
+            if track is not None:
+                out.append(track)
+            if len(out) >= count:
+                break
+        return out
+
+    def search(self, query: str, limit: int = 20) -> list[dict]:
+        count = max(1, min(int(limit or 10), 50))
+        try:
+            with self._lock:
+                client = self._get_client()
+                raw = client.search(query, filter="songs", limit=max(20, count))
+        except Exception as exc:
+            raise ProviderError(f"ytmusicapi: {exc}") from exc
+        return self._parse_items(raw, count)
+
+    def suggest(self, query: str, limit: int = 8) -> list[str]:
+        try:
+            with self._lock:
+                client = self._get_client()
+                items = client.get_search_suggestions(query)
+        except Exception as exc:
+            raise ProviderError(f"ytmusicapi suggest: {exc}") from exc
+        out: list[str] = []
+        for item in items or []:
+            text = ""
+            if isinstance(item, str):
+                text = item
+            elif isinstance(item, dict):
+                text = str(item.get("text") or item.get("suggestion") or "")
+            text = _clean_text(text)
+            if text and text not in out:
+                out.append(text)
+            if len(out) >= limit:
+                break
+        return out
+
+
+class _LineDaemonClient:
+    """Постоянный дочерний процесс (Java/Node) с JSON-строками stdin/stdout."""
+
+    name = "daemon"
+
+    def __init__(self, command: list[str], cwd: Path, request_timeout: float = 10.0):
+        self._command = command
+        self._cwd = str(cwd)
+        self._request_timeout = float(request_timeout)
+        self._proc: subprocess.Popen | None = None
+        self._start_lock = threading.Lock()
+        self._result_lock = threading.Lock()
+        self._ready = threading.Event()
+        self._results: "queue.Queue[dict]" = queue.Queue()
+        self._atexit_registered = False
+
+    def start(self) -> None:
+        with self._start_lock:
+            proc = self._proc
+            if proc is not None and proc.poll() is None:
+                return
+            self._ready.clear()
+            self._drain_results()
+            try:
+                proc = subprocess.Popen(
+                    self._command,
+                    cwd=self._cwd,
+                    stdin=subprocess.PIPE,
+                    stdout=subprocess.PIPE,
+                    stderr=subprocess.DEVNULL,
+                    text=True,
+                    encoding="utf-8",
+                    bufsize=1,
+                )
+            except Exception as exc:
+                log.warning("%s helper start failed: %s", self.name, exc)
+                self._proc = None
+                return
+            self._proc = proc
+            threading.Thread(
+                target=self._read_loop, args=(proc,), daemon=True,
+                name=f"{self.name}-helper",
+            ).start()
+            if not self._atexit_registered:
+                atexit.register(self.stop)
+                self._atexit_registered = True
+
+    def stop(self) -> None:
+        proc = self._proc
+        if proc is not None and proc.poll() is None:
+            try:
+                proc.terminate()
+            except Exception:
+                pass
+        self._ready.clear()
+
+    def _drain_results(self) -> None:
+        while True:
+            try:
+                self._results.get_nowait()
+            except queue.Empty:
+                break
+
+    def _read_loop(self, proc: subprocess.Popen) -> None:
+        try:
+            for line in proc.stdout:
+                line = (line or "").strip()
+                if not line:
+                    continue
+                try:
+                    msg = json.loads(line)
+                except Exception:
+                    continue
+                if not isinstance(msg, dict):
+                    continue
+                if msg.get("ready"):
+                    self._ready.set()
+                    continue
+                if "items" in msg or "error" in msg:
+                    self._results.put(msg)
+        except Exception:
+            pass
+        finally:
+            if self._proc is proc:
+                self._ready.clear()
+                self._proc = None
+            try:
+                if proc.stdin:
+                    proc.stdin.close()
+            except Exception:
+                pass
+            try:
+                proc.wait(timeout=1)
+            except Exception:
+                pass
+
+    def is_ready(self) -> bool:
+        proc = self._proc
+        return proc is not None and proc.poll() is None and self._ready.is_set()
+
+    def _request(self, query: str, limit: int) -> list[dict] | None:
+        if not self.is_ready():
+            self.start()
+            return None
+        if not self._result_lock.acquire(blocking=False):
+            # Помощник занят другим запросом; не копим очередь.
+            return None
+        try:
+            self._drain_results()
+            proc = self._proc
+            if proc is None or proc.poll() is not None or not self._ready.is_set():
+                return None
+            line = (
+                base64.b64encode(query.encode("utf-8")).decode("ascii")
+                + "\t" + str(max(1, min(int(limit or 20), 50))) + "\n"
+            )
+            try:
+                proc.stdin.write(line)
+                proc.stdin.flush()
+            except Exception as exc:
+                log.info("%s helper write failed: %s", self.name, exc)
+                self._ready.clear()
+                return None
+            try:
+                msg = self._results.get(timeout=self._request_timeout)
+            except queue.Empty:
+                raise ProviderError(f"{self.name}: timeout")
+            if not isinstance(msg, dict):
+                return None
+            if msg.get("error"):
+                raise ProviderError(f"{self.name}: {msg.get('error')}")
+            items = msg.get("items")
+            return items if isinstance(items, list) else []
+        finally:
+            self._result_lock.release()
+
+
+class NewPipeClient(_LineDaemonClient):
+    """NewPipe Extractor (Java helper) — поиск YouTube Music songs."""
+
+    name = "newpipe"
+
+    def __init__(self):
+        base = BASE_DIR / "tools" / "newpipe"
+        java = shutil.which("java") or "java"
+        self.available = (
+            (base / "classes" / "SearchCli.class").is_file()
+            and (base / "lib" / "NewPipeExtractor-v0.27.2.jar").is_file()
+            and bool(shutil.which("java"))
+        )
+        classpath = f"{base / 'classes'}:{base / 'lib'}/*"
+        super().__init__(
+            [java, "-Djava.net.preferIPv4Stack=true", "-cp", classpath, "SearchCli", "--serve"],
+            cwd=base,
+            request_timeout=25.0,
+        )
+
+    def search(self, query: str, limit: int = 20) -> list[dict]:
+        if not self.available:
+            return []
+        items = self._request(query, limit)
+        if not items:
+            return []
+        out: list[dict] = []
+        for item in items:
+            if not isinstance(item, dict):
+                continue
+            track = _youtube_normalize_track(
+                item.get("id"),
+                title=item.get("title") or "",
+                artist=item.get("uploader") or "",
+                duration=item.get("duration") or 0,
+                thumbnail=item.get("thumbnail") or "",
+                explicit_artist=False,
+            )
+            if track is not None:
+                out.append(track)
+        return out
+
+
+class YouTubeJsClient(_LineDaemonClient):
+    """YouTube.js (Node helper) — InnerTube /search."""
+
+    name = "youtubejs"
+
+    def __init__(self):
+        base = BASE_DIR / "tools" / "youtube_js"
+        node = shutil.which("node") or "node"
+        self.available = (
+            (base / "helper.mjs").is_file()
+            and (base / "node_modules" / "youtubei.js" / "package.json").is_file()
+            and bool(shutil.which("node"))
+        )
+        super().__init__(
+            [node, str(base / "helper.mjs")],
+            cwd=base,
+            request_timeout=25.0,
+        )
+
+    def search(self, query: str, limit: int = 20) -> list[dict]:
+        if not self.available:
+            return []
+        items = self._request(query, limit)
+        if not items:
+            return []
+        out: list[dict] = []
+        for item in items:
+            if not isinstance(item, dict):
+                continue
+            track = _youtube_normalize_track(
+                item.get("id"),
+                title=item.get("title") or "",
+                artist=item.get("uploader") or "",
+                duration=item.get("duration") or 0,
+                thumbnail=item.get("thumbnail") or "",
+                explicit_artist=False,
+            )
+            if track is not None:
+                out.append(track)
+        return out
+
+
+class VeromeClient:
+    """Verome API (YouTube Music / Piped) — настраиваемый HTTP-эндпоинт."""
+
+    name = "verome"
+
+    def __init__(self, base_url: str | None = None):
+        self.base_url = (
+            base_url if base_url is not None
+            else os.getenv("VEROME_API_URL", "https://verome-api.deno.dev")
+        ).strip().rstrip("/")
+        self.session = requests.Session()
+        self.session.headers.update({
+            "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 Chrome/124 Safari/537.36",
+            "Accept": "application/json",
+        })
+
+    def search(self, query: str, limit: int = 20) -> list[dict]:
+        if not self.base_url:
+            raise ProviderError("verome: VEROME_API_URL не задан")
+        count = max(1, min(int(limit or 10), 50))
+        try:
+            response = self.session.get(
+                self.base_url + "/api/search",
+                params={"q": query, "filter": "songs"},
+                timeout=4,
+            )
+            if response.status_code >= 400:
+                raise ProviderError(f"verome: HTTP {response.status_code}")
+            data = response.json()
+        except ProviderError:
+            raise
+        except Exception as exc:
+            raise ProviderError(f"verome: {exc}") from exc
+        results = data.get("results") if isinstance(data, dict) else data
+        if not isinstance(results, list):
+            return []
+        out: list[dict] = []
+        for raw in results:
+            if not isinstance(raw, dict):
+                continue
+            video_id = raw.get("videoId") or raw.get("fallbackVideoId")
+            if not video_id:
+                continue
+            artists = []
+            for artist in raw.get("artists") or []:
+                if isinstance(artist, dict):
+                    name = _clean_text(artist.get("name") or "")
+                else:
+                    name = _clean_text(artist)
+                if name:
+                    artists.append(name)
+            artist = ", ".join(dict.fromkeys(artists))
+            if not artist and raw.get("author"):
+                artist = _clean_text(raw.get("author"))
+            duration = raw.get("duration_seconds")
+            if duration in (None, "", 0):
+                duration = raw.get("duration") or raw.get("lengthSeconds") or 0
+            thumb = _pick_thumbnail_url(
+                raw.get("thumbnails") or raw.get("thumbnail")
+                or raw.get("thumbnailUrl") or raw.get("videoThumbnails")
+            )
+            album_raw = raw.get("album")
+            album = album_raw.get("name") if isinstance(album_raw, dict) else (album_raw if isinstance(album_raw, str) else None)
+            track = _youtube_normalize_track(
+                video_id,
+                title=raw.get("title") or "",
+                artist=artist,
+                duration=duration,
+                thumbnail=thumb,
+                album=album,
+                year=raw.get("year"),
+                explicit_artist=bool(artist),
+            )
+            if track is not None:
+                out.append(track)
+            if len(out) >= count:
+                break
+        return out
+
+    def suggest(self, query: str, limit: int = 8) -> list[str]:
+        if not self.base_url:
+            return []
+        response = self.session.get(
+            self.base_url + "/api/search/suggestions",
+            params={"q": query, "music": "1"},
+            timeout=3,
+        )
+        response.raise_for_status()
+        data = response.json() or {}
+        items = data.get("suggestions") if isinstance(data, dict) else data
+        return [str(x)[:120] for x in (items or []) if x][:limit]
+
+
+class InvidiousClient:
+    """Invidious: публичные инстансы с ротацией и динамическим списком."""
+
+    name = "invidious"
+    _FALLBACK_INSTANCES = (
+        "https://yt.chocolatemoo53.com",
+        "https://invidious.nerdvpn.de",
+        "https://inv.nadeko.net",
+        "https://yewtu.be",
+    )
+
+    def __init__(self, timeout: float = 3.5):
+        self.timeout = float(timeout)
+        self.session = requests.Session()
+        self.session.headers.update({
+            "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 Chrome/124 Safari/537.36",
+            "Accept": "application/json",
+        })
+        self._instances: list[str] = list(self._FALLBACK_INSTANCES)
+        self._instances_ts = 0.0
+        self._instances_lock = threading.Lock()
+        self._dead_until: dict[str, float] = {}
+
+    def _refresh_instances(self) -> None:
+        now = time.monotonic()
+        with self._instances_lock:
+            if self._instances_ts and now - self._instances_ts < 1800:
+                return
+            self._instances_ts = now
+            try:
+                response = self.session.get(
+                    "https://api.invidious.io/instances.json",
+                    params={"sort_by": "type,users"},
+                    timeout=4,
+                )
+                response.raise_for_status()
+                discovered: list[str] = []
+                for entry in response.json() or []:
+                    if not isinstance(entry, list) or len(entry) < 2:
+                        continue
+                    info = entry[1] if isinstance(entry[1], dict) else {}
+                    uri = str(info.get("uri") or "").rstrip("/")
+                    if (
+                        uri.startswith("https://")
+                        and info.get("type", "https") == "https"
+                        and info.get("api") is not False
+                    ):
+                        discovered.append(uri)
+                merged = list(dict.fromkeys([*self._instances, *discovered]))
+                self._instances = merged
+            except Exception as exc:
+                log.info("invidious instances refresh failed: %s", exc)
+
+    def _mark_dead(self, base: str, ttl: float = 300.0) -> None:
+        self._dead_until[base] = time.monotonic() + ttl
+        with self._instances_lock:
+            if base in self._instances and len(self._instances) > 1:
+                self._instances = [x for x in self._instances if x != base] + [base]
+
+    def _promote(self, base: str) -> None:
+        with self._instances_lock:
+            if base in self._instances:
+                self._instances = [base] + [x for x in self._instances if x != base]
+
+    def search(self, query: str, limit: int = 20) -> list[dict]:
+        count = max(1, min(int(limit or 10), 50))
+        self._refresh_instances()
+        now = time.monotonic()
+        with self._instances_lock:
+            candidates = list(self._instances)
+        alive = [base for base in candidates if self._dead_until.get(base, 0.0) <= now]
+        if not alive:
+            alive = candidates[:3]
+            for base in alive:
+                self._dead_until.pop(base, None)
+        last_error = ""
+        for base in alive[:8]:
+            try:
+                response = self.session.get(
+                    base + "/api/v1/search",
+                    params={"q": query, "type": "video"},
+                    timeout=self.timeout,
+                )
+                if response.status_code != 200:
+                    last_error = f"HTTP {response.status_code}"
+                    self._mark_dead(base)
+                    continue
+                text = response.text or ""
+                if not text.lstrip().startswith("["):
+                    last_error = "non-json response"
+                    self._mark_dead(base)
+                    continue
+                data = response.json()
+                if not isinstance(data, list):
+                    self._mark_dead(base)
+                    continue
+                out: list[dict] = []
+                for raw in data:
+                    if not isinstance(raw, dict):
+                        continue
+                    if raw.get("type") not in (None, "video"):
+                        continue
+                    video_id = raw.get("videoId")
+                    if not video_id:
+                        continue
+                    thumb = f"https://i.ytimg.com/vi/{video_id}/hqdefault.jpg"
+                    track = _youtube_normalize_track(
+                        video_id,
+                        title=raw.get("title") or "",
+                        artist=raw.get("author") or raw.get("uploader") or "",
+                        duration=raw.get("lengthSeconds") or raw.get("duration") or 0,
+                        thumbnail=thumb,
+                        explicit_artist=False,
+                    )
+                    if track is not None:
+                        out.append(track)
+                    if len(out) >= count:
+                        break
+                if out:
+                    self._promote(base)
+                    self._dead_until.pop(base, None)
+                    return out
+            except Exception as exc:
+                last_error = str(exc)
+                self._mark_dead(base)
+                continue
+        if last_error:
+            raise ProviderError(f"invidious: {last_error}")
+        return []
+
+    def suggest(self, query: str, limit: int = 8) -> list[str]:
+        now = time.monotonic()
+        with self._instances_lock:
+            candidates = list(self._instances)
+        for base in candidates[:4]:
+            if self._dead_until.get(base, 0.0) > now:
+                continue
+            try:
+                response = self.session.get(
+                    base + "/api/v1/search/suggestions",
+                    params={"q": query},
+                    timeout=2.5,
+                )
+                if response.status_code != 200:
+                    continue
+                data = response.json() or {}
+                items = data.get("suggestions") if isinstance(data, dict) else data
+                if isinstance(items, list) and items:
+                    return [str(x)[:120] for x in items if x][:limit]
+            except Exception:
+                continue
+        return []
+
+
 class WikimediaCommonsClient:
     """Wikimedia Commons: свободные аудио/музыка, прямые OGG/MP3/FLAC без ключей."""
 
@@ -4121,62 +4842,35 @@ class HumyClient:
 
 
 def _init_providers() -> dict:
-    """Инициализация всех источников. Падение одного не роняет сервис."""
+    """Инициализация источников: только YouTube-поисковики + playback yt-dlp."""
     providers: dict[str, object] = {}
-    # YouTube and its search endpoints are intentionally excluded from new search results.
-    if VK_ACCESS_TOKEN:
+    specs = (
+        ("ytmusic", YTMusicClient),
+        ("newpipe", NewPipeClient),
+        ("youtubejs", YouTubeJsClient),
+        ("verome", VeromeClient),
+        ("invidious", InvidiousClient),
+    )
+    for key, cls in specs:
         try:
-            providers["vk"] = VkClient(VK_ACCESS_TOKEN, VK_USER_AGENT)
-            log.info("VKpyMusic готов")
-        except Exception as e:
-            log.error("VKpyMusic не инициализирован: %s", e)
-    else:
-        log.warning("VK_ACCESS_TOKEN не задан — VK поиск отключён")
-    try:
-        providers["audius"] = AudiusClient(AUDIUS_BASE_URL, AUDIUS_BEARER, AUDIUS_API_KEY)
-        log.info("Audius готов")
-    except Exception:
-        log.exception("Audius недоступен")
-    if YANDEX_MUSIC_TOKEN:
-        try:
-            yandex = YandexMusicClient(YANDEX_MUSIC_TOKEN, YANDEX_PROXIES)
-            providers["yandex"] = yandex
-            log.info("Yandex Music готов (прокси: %s)", len(YANDEX_PROXIES))
+            client = cls()
+            if getattr(client, "available", True) is False:
+                log.warning("%s: зависимости не найдены — источник отключён", key)
+                continue
+            providers[key] = client
+            log.info("YouTube поиск: %s готов", key)
         except Exception:
-            log.exception("Yandex Music недоступен")
-    else:
-        log.warning("YANDEX_MUSIC_TOKEN не задан — Yandex Music отключён")
+            log.exception("YouTube поиск: %s не инициализирован", key)
     try:
-        dydki = DydkiClient()
-        dydki.search_enabled = False
-        providers["dydki"] = dydki
-        log.info("Dydki готов (fallback скачивания)")
+        youtube = YouTubeClient()
+        youtube.search_enabled = False
+        providers["youtube"] = youtube
+        log.info("YouTube (yt-dlp) готов к воспроизведению и скачиванию")
     except Exception:
-        log.exception("Dydki недоступен")
-    try:
-        providers["archive"] = InternetArchiveClient()
-        log.info("Internet Archive готов")
-    except Exception:
-        log.exception("Internet Archive недоступен")
-    try:
-        providers["musicbrainz"] = MusicBrainzClient()
-        log.info("MusicBrainz готов")
-    except Exception:
-        log.exception("MusicBrainz недоступен")
-    try:
-        providers["lastfm"] = LastFmClient()
-        log.info("Last.fm %s", "готов" if LASTFM_API_KEY else "без ключа — пропущен")
-    except Exception:
-        log.exception("Last.fm недоступен")
-    try:
-        providers["discogs"] = DiscogsClient()
-        log.info("Discogs %s", "готов" if DISCOGS_TOKEN else "без токена — пропущен")
-    except Exception:
-        log.exception("Discogs недоступен")
+        log.exception("YouTube playback клиент недоступен")
     if not providers:
-        raise RuntimeError("ни один музыкальный провайдер не доступен")
+        raise RuntimeError("ни один источник не доступен")
     return providers
-
 
 _PROVIDER_WEIGHT = {
     "dydki": 32,
@@ -5910,7 +6604,10 @@ async def _compute_web_search(cache_key: str, query: str) -> dict:
         meta.get("limited_reason") or (artist_meta or {}).get("limited_reason"),
         meta.get("failed"), meta.get("timed_out"),
     )
-    _cache_put(WEB_SEARCH_CACHE, cache_key, payload, SEARCH_CACHE_TTL)
+    # Пустую неполную выдачу (например, пока тяжёлые источники прогревались)
+    # не кэшируем, иначе пользователь 5 минут видит «ничего не найдено».
+    if results or meta.get("complete"):
+        _cache_put(WEB_SEARCH_CACHE, cache_key, payload, SEARCH_CACHE_TTL)
     return payload
 
 
@@ -5973,7 +6670,7 @@ async def web_wave(request: web.Request) -> web.Response:
     cached = _cache_get(WEB_WAVE_CACHE, cache_key, 90)
     if cached is not None:
         return web.json_response(cached)
-    if not PROVIDERS.get("yandex"):
+    if _wave_search_client() is None:
         return _json_error("Сервис ещё поднимается. Попробуйте через минуту.", 503)
     if not await asyncio.to_thread(_wave_available, user_id):
         return web.json_response({"results": [], "total": 0, "available": False})
@@ -6006,16 +6703,26 @@ async def web_suggest(request: web.Request) -> web.Response:
     cached = _cache_get(WEB_SUGGEST_CACHE, cache_key, 120)
     if cached is not None:
         return web.json_response(cached)
-    client = PROVIDERS.get("yandex")
-    suggest = getattr(client, "suggest", None)
     items: list[str] = []
-    if suggest is not None:
+    order = ("ytmusic", "verome", "invidious")
+    candidates = [PROVIDERS.get(k) for k in order]
+    candidates += [c for c in PROVIDERS.values() if c not in candidates]
+    for client in candidates:
+        if client is None:
+            continue
+        suggest = getattr(client, "suggest", None)
+        if not callable(suggest):
+            continue
         try:
-            items = await asyncio.wait_for(
-                asyncio.to_thread(suggest, query, 8), timeout=8,
+            found = await asyncio.wait_for(
+                asyncio.to_thread(suggest, query, 8), timeout=4,
             )
         except Exception as exc:
-            log.info("web suggest failed: %s", exc)
+            log.info("web suggest via %s failed: %s", getattr(client, "name", "?"), exc)
+            continue
+        if found:
+            items = list(found)
+            break
     payload = {"suggestions": [str(x)[:120] for x in items if x][:8]}
     _cache_put(WEB_SUGGEST_CACHE, cache_key, payload, 120)
     return web.json_response(payload)
@@ -6262,10 +6969,14 @@ async def web_yt_health(request: web.Request) -> web.Response:
         if getattr(provider, "search_enabled", True) is not False
     )
     return web.json_response({
-        "ok": bool(active or PROVIDERS),
+        "ok": bool(active),
         "ytdlp_ok": bool(ytdlp),
         "ytdlp": version or YTDLP_BIN,
-        "providers": active or sorted(PROVIDERS),
+        "providers": active,
+        "playback": sorted(
+            name for name, provider in PROVIDERS.items()
+            if getattr(provider, "search_enabled", True) is False
+        ),
         "clients": list(_YTDLP_CLIENTS),
     })
 
@@ -7922,12 +8633,20 @@ async def providers_init_loop() -> None:
         try:
             PROVIDERS = await asyncio.to_thread(_init_providers)
             log.info("Провайдеры готовы: %s", ", ".join(PROVIDERS))
-            yandex_client = PROVIDERS.get("yandex")
-            probe = getattr(yandex_client, "_probe_proxies", None)
-            if callable(probe):
+            # Прогреваем тяжёлые помощники (JVM/Node) в фоне, чтобы первый
+            # поиск пользователя не ждал загрузку классов/модулей.
+            for name in ("newpipe", "youtubejs"):
+                client = PROVIDERS.get(name)
+                starter = getattr(client, "start", None)
+                if callable(starter):
+                    threading.Thread(
+                        target=starter, daemon=True, name=f"{name}-warmup",
+                    ).start()
+            ytmusic_client = PROVIDERS.get("ytmusic")
+            warmup = getattr(ytmusic_client, "warmup", None)
+            if callable(warmup):
                 threading.Thread(
-                    target=probe, kwargs={"force": False},
-                    daemon=True, name="yandex-probe-warmup",
+                    target=warmup, daemon=True, name="ytmusic-warmup",
                 ).start()
             return
         except Exception as e:

@@ -1,0 +1,8 @@
+{
+  "name": "mp3ier-youtube-js-helper",
+  "private": true,
+  "type": "module",
+  "dependencies": {
+    "youtubei.js": "18.3.0"
+  }
+}

@@ -10,6 +10,7 @@ import asyncio
 import gzip
 import hashlib
 import hmac
+import io
 import json
 import tempfile
 import time
@@ -536,37 +537,155 @@ class PrepareCacheTests(unittest.TestCase):
 
 
 class ProviderInitTests(unittest.TestCase):
-    def test_yandex_registered_and_dydki_search_disabled(self):
-        created = {}
+    def test_youtube_search_providers_registered_playback_only_ytdlp(self):
+        created = {"search": 0}
 
-        class FakeYandex:
-            def __init__(self, token, proxies):
-                created["yandex"] = (token, proxies)
-
-        class FakeDydki:
-            search_enabled = True
-
+        class FakeSearch:
             def __init__(self):
-                created["dydki"] = True
+                self.search_enabled = True
+                created["search"] += 1
 
-        def boom(*_a, **_k):
-            raise RuntimeError("offline")
+        class FakeYouTube:
+            def __init__(self):
+                self.search_enabled = True
 
-        with mock.patch.object(bot, "VK_ACCESS_TOKEN", ""), \
-                mock.patch.object(bot, "YANDEX_MUSIC_TOKEN", "token"), \
-                mock.patch.object(bot, "YANDEX_PROXIES", ["http://proxy:1"]), \
-                mock.patch.object(bot, "AudiusClient", boom), \
-                mock.patch.object(bot, "YandexMusicClient", FakeYandex), \
-                mock.patch.object(bot, "DydkiClient", FakeDydki), \
-                mock.patch.object(bot, "InternetArchiveClient", boom), \
-                mock.patch.object(bot, "MusicBrainzClient", boom), \
-                mock.patch.object(bot, "LastFmClient", boom), \
-                mock.patch.object(bot, "DiscogsClient", boom):
+        with mock.patch.multiple(
+            bot,
+            YTMusicClient=FakeSearch,
+            NewPipeClient=FakeSearch,
+            YouTubeJsClient=FakeSearch,
+            VeromeClient=FakeSearch,
+            InvidiousClient=FakeSearch,
+            YouTubeClient=FakeYouTube,
+        ):
             providers = bot._init_providers()
-        self.assertIn("yandex", providers)
-        self.assertIn("dydki", providers)
-        self.assertIs(providers["dydki"].search_enabled, False)
-        self.assertEqual(created["yandex"], ("token", ["http://proxy:1"]))
+
+        self.assertEqual(
+            set(providers),
+            {"ytmusic", "newpipe", "youtubejs", "verome", "invidious", "youtube"},
+        )
+        self.assertEqual(created["search"], 5)
+        self.assertIs(providers["youtube"].search_enabled, False)
+        for old_name in (
+            "yandex", "vk", "audius", "dydki", "archive",
+            "musicbrainz", "lastfm", "discogs",
+        ):
+            self.assertNotIn(old_name, providers)
+
+
+class YouTubeSearchProviderTests(unittest.TestCase):
+    def test_duration_seconds_and_normalized_track(self):
+        self.assertEqual(bot._duration_seconds("2:10"), 130)
+        self.assertEqual(bot._duration_seconds(154), 154)
+        track = bot._youtube_normalize_track(
+            "fh48h1gclVQ", title="Нефертити", artist="Ицык Цыпер",
+            duration=130, thumbnail="https://i.ytimg.com/vi/fh48h1gclVQ/hqdefault.jpg",
+            explicit_artist=True,
+        )
+        self.assertEqual(track["provider"], "youtube")
+        self.assertEqual(track["key"], "youtube:fh48h1gclVQ")
+        self.assertEqual(track["duration_ms"], 130000)
+        self.assertTrue(track["playable"])
+        self.assertEqual(track["ext"], "yt")
+        self.assertIsNone(bot._youtube_normalize_track("bad-id", "x"))
+
+    def test_ytmusic_client_parses_songs(self):
+        client = bot.YTMusicClient()
+        raw_song = {
+            "videoId": "fh48h1gclVQ",
+            "title": "Нефертити",
+            "artists": [{"name": "Ицык Цыпер"}],
+            "album": {"name": "Нефертити"},
+            "duration_seconds": 130,
+            "thumbnails": [{"url": "https://yt3.example/a.jpg", "width": 120}],
+        }
+        fake = types.SimpleNamespace(
+            search=lambda query, filter=None, limit=None: [raw_song],
+            get_search_suggestions=lambda query: ["нефертити", "нефертити ремикс"],
+        )
+        client._client = fake
+        tracks = client.search("нефертити", 5)
+        self.assertEqual(len(tracks), 1)
+        self.assertEqual(tracks[0]["id"], "fh48h1gclVQ")
+        self.assertEqual(tracks[0]["artist"], "Ицык Цыпер")
+        self.assertEqual(tracks[0]["album"], "Нефертити")
+        self.assertEqual(tracks[0]["duration_ms"], 130000)
+        self.assertEqual(client.suggest("нефер", 5), ["нефертити", "нефертити ремикс"])
+
+    def test_newpipe_and_youtubejs_parse_helper_items(self):
+        item = [{
+            "id": "fh48h1gclVQ",
+            "title": "Нефертити",
+            "uploader": "Ицык Цыпер",
+            "duration": 130,
+            "thumbnail": "https://i.ytimg.com/vi/fh48h1gclVQ/hqdefault.jpg",
+        }]
+        for cls in (bot.NewPipeClient, bot.YouTubeJsClient):
+            client = cls()
+            client.available = True
+            with mock.patch.object(client, "_request", return_value=item):
+                tracks = client.search("нефертити", 5)
+            self.assertEqual(len(tracks), 1)
+            self.assertEqual(tracks[0]["key"], "youtube:fh48h1gclVQ")
+            self.assertEqual(tracks[0]["artist"], "Ицык Цыпер")
+            self.assertEqual(tracks[0]["duration_ms"], 130000)
+            client.stop()
+
+    def test_verome_client_parses_response(self):
+        class Resp:
+            status_code = 200
+
+            @staticmethod
+            def json():
+                return {
+                    "results": [{
+                        "videoId": "fh48h1gclVQ",
+                        "title": "Нефертити",
+                        "artists": [{"name": "Ицык Цыпер"}],
+                        "duration": "2:10",
+                        "thumbnails": [{"url": "https://yt3.example/a.jpg", "width": 100}],
+                    }],
+                }
+
+        client = bot.VeromeClient("https://verome.example")
+        with mock.patch.object(client.session, "get", return_value=Resp()):
+            tracks = client.search("нефертити", 5)
+        self.assertEqual(len(tracks), 1)
+        self.assertEqual(tracks[0]["provider"], "youtube")
+        self.assertEqual(tracks[0]["id"], "fh48h1gclVQ")
+        self.assertEqual(tracks[0]["duration_ms"], 130000)
+
+    def test_invidious_client_rotates_and_parses(self):
+        class Resp:
+            status_code = 200
+            text = '[{"type":"video"}]'
+
+            @staticmethod
+            def json():
+                return [{
+                    "type": "video",
+                    "videoId": "fh48h1gclVQ",
+                    "title": "Нефертити",
+                    "author": "Ицык Цыпер",
+                    "lengthSeconds": 130,
+                }]
+
+        client = bot.InvidiousClient()
+        client._instances_ts = time.monotonic()
+        with mock.patch.object(client.session, "get", return_value=Resp()):
+            tracks = client.search("нефертити", 5)
+        self.assertEqual(len(tracks), 1)
+        self.assertEqual(tracks[0]["key"], "youtube:fh48h1gclVQ")
+        self.assertEqual(tracks[0]["artist"], "Ицык Цыпер")
+        self.assertEqual(tracks[0]["duration_ms"], 130000)
+
+    def test_wave_search_client_prefers_new_search_sources(self):
+        fake = types.SimpleNamespace(search_enabled=True)
+        playback = types.SimpleNamespace(search_enabled=False)
+        with mock.patch.object(bot, "PROVIDERS", {
+            "youtube": playback, "ytmusic": fake,
+        }):
+            self.assertIs(bot._wave_search_client(), fake)
 
 
 class FakeWebRequest:
@@ -891,6 +1010,70 @@ class AuthTests(unittest.TestCase):
             self.assertEqual(stale.status, 404)
 
 
+class PlaylistCoverTests(unittest.TestCase):
+    def test_cover_upload_sanitizes_and_saves_webp(self):
+        from PIL import Image
+
+        img = io.BytesIO()
+        Image.new("RGB", (256, 256), (20, 40, 60)).save(img, format="PNG")
+        raw = img.getvalue()
+
+        class Part:
+            def __init__(self, name, value, headers=None):
+                self.name = name
+                self.value = value
+                self.headers = headers or {}
+
+            async def text(self):
+                return self.value
+
+            async def read_chunk(self, size=65536):
+                if not isinstance(self.value, bytes) or not self.value:
+                    return b""
+                chunk = self.value[:size]
+                self.value = self.value[size:]
+                return chunk
+
+        class Multipart:
+            def __init__(self, parts):
+                self._parts = list(parts)
+
+            async def next(self):
+                return self._parts.pop(0) if self._parts else None
+
+        class CoverRequest:
+            async def multipart(self):
+                return Multipart([
+                    Part("playlist", "p1"),
+                    Part("file", raw, {"Content-Type": "image/png"}),
+                ])
+
+        saved = {}
+
+        def save_user(uid, name, username, avatar, seconds, likes, playlists, history):
+            saved["playlists"] = playlists
+
+        user = {
+            "id": 123, "name": "Test", "username": "", "avatar": "",
+            "seconds": 0, "likes": [], "history": [],
+            "playlists": [{"id": "p1", "name": "2021", "tracks": [], "cover": ""}],
+        }
+        with tempfile.TemporaryDirectory() as tmp:
+            covers = Path(tmp) / "covers"
+            with mock.patch.object(bot, "_session_user", return_value={"id": 123}), \
+                    mock.patch.object(bot, "_rate_limited", return_value=False), \
+                    mock.patch.object(bot, "_get_mp3ier_user", return_value=user), \
+                    mock.patch.object(bot, "_save_mp3ier_user", side_effect=save_user), \
+                    mock.patch.object(bot, "PLAYLIST_COVER_DIR", covers):
+                response = asyncio.run(bot.web_playlist_cover_upload(CoverRequest()))
+        self.assertEqual(response.status, 200)
+        data = json.loads(response.body.decode("utf-8"))
+        self.assertTrue(data["ok"])
+        self.assertTrue(data["cover"].startswith("api/playlist-cover/123/"))
+        self.assertTrue(data["cover"].endswith(".webp"))
+        self.assertTrue(saved["playlists"][0]["cover"].endswith(".webp"))
+
+
 class StreamAndShareTests(unittest.TestCase):
     def test_parse_range_variants(self):
         self.assertEqual(bot._parse_range("bytes=0-99", 1000), (0, 99))
@@ -1126,6 +1309,23 @@ class FrontendAssetTests(unittest.TestCase):
         self.assertIn('data-setting="prefetch"', self.html)
         for token in ("data-accent=", "data-font=", "data-radius="):
             self.assertIn(token, self.css)
+
+    def test_search_abort_cover_compression_and_youtube_sources(self):
+        self.assertNotIn("'Запрос отменён'", self.js)
+        self.assertIn("if (err && err.name === 'AbortError') return;", self.js)
+        self.assertIn("if (controller !== state.searchController || controller.signal.aborted) return;", self.js)
+        self.assertIn("function compressCoverImage(file)", self.js)
+        self.assertIn("canvas.toBlob", self.js)
+        self.assertIn("response.status === 413", self.js)
+        self.assertIn("Загружаем обложку…", self.js)
+        for label in (
+            "ytmusicapi", "NewPipe Extractor", "YouTube.js",
+            "Verome API", "Invidious",
+        ):
+            self.assertIn(label, self.html)
+        self.assertNotIn("Yandex Music", self.html)
+        for key in ("ytmusic", "newpipe", "youtubejs", "verome", "invidious"):
+            self.assertIn(key, self.js)
 
     def test_playback_cache_repeat_prefetch_login_and_share(self):
         self.assertIn("AUDIO_CACHE_MAX = 8", self.js)
